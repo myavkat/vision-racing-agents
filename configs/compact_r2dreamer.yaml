@@ -1,0 +1,82 @@
+# Compact R2-Dreamer training config (CarRacing-v3, 4 GB VRAM profile)
+# All keys are consumed by vision_racing.algos.compact_r2dreamer.{model,trainer}.
+algorithm: compact_r2dreamer
+
+# World-model loss mode: "r2dreamer" enables Barlow Twins redundancy reduction
+# on top of KL balancing; "dreamer" is the decoder-free DreamerV3 XS fallback
+# (Barlow term exactly 0, projectors unused). Neither mode has a pixel decoder.
+rep_loss: r2dreamer
+
+seed: 0
+device: auto
+amp: true
+
+# Shared environment / preprocessing
+spatial_size: 64
+action_mode: 2d_split
+action_repeat: 2
+randomize_fraction: 0.8
+lap_complete_percent: 0.95
+stall_enabled: true
+stall_min_step: 50
+stall_no_reward_steps: 100
+stall_min_cum_reward: -25.0
+
+# Encoder / RSSM architecture
+cnn_channels: [32, 64, 64, 128]
+embed_dim: 1024            # visual embedding width; RSSM input = 1024 + 128 = 1152
+hud_embed_dim: 128
+hud_dim: 7
+deter: 512
+stoch: 32
+classes: 16
+unimix: 0.01
+hidden_units: 256          # RSSM prior/posterior and head/actor/critic hidden width
+free_bits: 1.0
+kl_dyn_scale: 0.5
+kl_rep_scale: 0.1
+
+# R2-Dreamer Barlow Twins redundancy reduction (single posterior projector
+# state_dim -> total_embed_dim paired with detached encoder embed on all B*T tokens)
+barlow_lambda: 0.0005      # off-diagonal decorrelation weight balanced for D=1152
+r2_loss_coef: 0.05         # weight of Barlow loss in the total WM loss
+
+# Reward / continue / critic twohot targets (symlog-spaced bins on [-20, 20])
+reward_bins: 255
+critic_bins: 255
+symlog_min: -20.0
+symlog_max: 20.0
+twohot_unimix: 0.01
+reward_loss_coef: 1.0
+continue_loss_coef: 1.0
+actor_log_std_min: -5.0
+actor_log_std_max: 2.0
+
+# Latent imagination actor-critic
+horizon: 15
+gamma: 0.99
+lambda: 0.95
+ent_coef: 3.0e-4
+target_ema: 0.98
+return_norm_low_percentile: 5.0
+return_norm_high_percentile: 95.0
+return_norm_momentum: 0.01
+ac_every: 1
+
+# Optimisation
+lr_wm: 3.0e-4
+lr_actor: 3.0e-4
+lr_critic: 3.0e-4
+adam_eps: 1e-5
+weight_decay: 0.0
+grad_clip: 10.0
+batch_size: 16
+batch_length: 32
+train_ratio: 32            # collected agent steps per gradient update
+replay_capacity_frames: 250000   # env frames; transitions = frames // action_repeat (~125k)
+pretrain_steps: 64         # minimum collected agent steps before updates (also >= batch_length)
+
+# Budget, logging and export
+total_env_steps: 400000    # nominal env frames budget
+log_interval: 10           # log one metrics.jsonl row per N updates
+export_interval: 0         # if > 0, refresh model_inference.pt every N updates (final always)

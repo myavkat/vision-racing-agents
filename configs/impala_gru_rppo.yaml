@@ -1,0 +1,48 @@
+# IMPALA CNN + GRU + Recurrent PPO training configuration (CarRacing-v3).
+# Consumed by src/vision_racing/algos/impala_gru_rppo/trainer.py.
+seed: 0
+device: auto
+run_dir: runs/impala_gru_rppo
+
+# Training budget and vectorized rollout geometry.
+total_env_steps: 2000000
+num_envs: 10
+vector_mode: async
+rollout_steps: 128
+chunk_len: 32
+minibatch_chunks: 8
+epochs: 4
+
+# Recurrent PPO hyperparameters.
+gamma: 0.99
+gae_lambda: 0.95
+clip_coef: 0.2
+clip_vf: 0.2
+vf_coef: 0.5
+ent_coef_start: 0.005
+ent_coef_end: 0.001
+lr_start: 0.0003
+lr_end: 0.00003
+max_grad_norm: 0.5
+adam_eps: 0.00001
+
+# Model and action interface.
+spatial_size: 64
+action_mode: 2d_split
+action_repeat: 2
+dist: beta
+channels: [16, 32, 32]
+embed_dim: 256
+hidden_dim: 256
+
+# Shared training wrappers (80/20 randomized/default palettes).
+randomize_fraction: 0.8
+lap_complete_percent: 0.95
+stall_enabled: true
+stall_min_step: 50
+stall_no_reward_steps: 100
+stall_min_cum_reward: -25.0
+
+# Checkpoint export and console logging.
+export_interval_updates: 50
+log_interval: 1
