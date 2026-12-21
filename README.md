@@ -66,3 +66,23 @@ Every packaged submission folder must pass `starter/validate.py` on CPU without 
 CUDA_VISIBLE_DEVICES="" python starter/validate.py dist/Group_XX/impala_gru_rppo
 CUDA_VISIBLE_DEVICES="" python starter/validate.py dist/Group_XX/compact_r2dreamer
 ```
+
+## Video Rendering
+
+`scripts/render_videos.py` exports single H.264 `.mp4` videos directly via `ffmpeg` (no intermediate PNG/GIF files). See [docs/video_rendering.md](docs/video_rendering.md) for the full reference.
+
+```bash
+# Singular run with observation/state telemetry overlay
+python scripts/render_videos.py singular \
+    --algo impala_gru_rppo \
+    --weights runs/impala_gru_rppo_smoke/model_inference.pt \
+    --seed 1000 --max-steps 400 \
+    --out runs/previews/rppo_seed1000.mp4
+
+# Aggregate ghost-pack overlay (camera: best | map | top3)
+python scripts/render_videos.py aggregate \
+    --run "rppo=impala_gru_rppo:runs/impala_gru_rppo_smoke/model_inference.pt" \
+    --run "r2=compact_r2dreamer:runs/compact_r2dreamer_smoke/model_inference.pt" \
+    --seed 1000 --camera top3 --max-steps 400 \
+    --out runs/previews/aggregate_seed1000_top3.mp4
+```
