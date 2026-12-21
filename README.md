@@ -1,0 +1,68 @@
+# Vision Racing Agents (CarRacing-v3)
+
+Course project for **Autonomous Car Racing** in Gymnasium `CarRacing-v3` (continuous actions, `96x96` RGB observations).
+
+We develop, train, and compare two distinct reinforcement learning algorithms under identical testing conditions, including visual domain randomization (`domain_randomize=True`):
+
+1. **IMPALA CNN + GRU + Recurrent PPO (`impala_gru_rppo`)**: Model-free on-policy recurrent RL.
+2. **Compact R2-Dreamer (`compact_r2dreamer`)**: Decoder-free, augmentation-free model-based RL world model.
+
+See [PROJECT_DESCRIPTION.md](PROJECT_DESCRIPTION.md) for assignment requirements and [PLAN.md](PLAN.md) for the end-to-end implementation, evaluation, and delivery plan.
+
+## Repository Layout
+
+```text
+vision-racing-agents/
+├── PROJECT_DESCRIPTION.md     # Course project brief
+├── PLAN.md                    # End-to-end implementation and delivery plan
+├── pyproject.toml             # Python 3.11/3.12 package and dependency spec
+├── starter/                   # Unmodified instructor starter files (agent.py, validate.py, environment.txt)
+├── src/vision_racing/
+│   ├── features/              # Shared domain-invariant spatial and HUD telemetry feature extractors
+│   ├── envs/                  # CarRacing-v3 training wrappers (action repeat, domain randomization, shaping)
+│   ├── eval/                  # Identical-condition evaluation harness (scores, track %, CPU/GPU latency)
+│   └── algos/
+│       ├── impala_gru_rppo/   # Algorithm 1 implementation
+│       └── compact_r2dreamer/ # Algorithm 2 implementation
+├── configs/                   # YAML experiment and evaluation configurations
+├── scripts/                   # Training, benchmarking, plotting, and submission packaging CLIs
+├── tests/                     # Interface, invariance, and CPU-inference tests
+└── report/                    # Two-page report source and figures
+```
+
+Packaged, self-contained submission folders are built into `dist/Group_XX/` (gitignored) so development stays DRY under `src/vision_racing/` while each submitted folder passes `starter/validate.py` in complete isolation.
+
+## Environment Setup
+
+Required environment versions (from `starter/README.md` and `starter/environment.txt`):
+
+- Python `3.11` or `3.12` (`.python-version` pins `3.11`)
+- `gymnasium[box2d]==1.2.2`, `pygame==2.6.1`, `Box2D 2.3.5`
+- System `swig` and C/C++ compiler if `box2d-py` builds from source
+
+With `uv`:
+
+```bash
+uv python install 3.11
+uv venv --python 3.11
+source .venv/bin/activate
+uv pip install swig
+uv pip install -e ".[dev,plot]"
+```
+
+With standard `pip` (inside a Python 3.11 or 3.12 virtual environment):
+
+```bash
+python -m pip install swig
+python -m pip install -r starter/environment.txt
+python -m pip install -e ".[dev,plot]"
+```
+
+## Validation Contract
+
+Every packaged submission folder must pass `starter/validate.py` on CPU without network access or retraining:
+
+```bash
+CUDA_VISIBLE_DEVICES="" python starter/validate.py dist/Group_XX/impala_gru_rppo
+CUDA_VISIBLE_DEVICES="" python starter/validate.py dist/Group_XX/compact_r2dreamer
+```

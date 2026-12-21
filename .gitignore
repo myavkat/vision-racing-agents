@@ -1,0 +1,49 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+.eggs/
+build/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Training runs, logs, checkpoints, and packaged submissions
+runs/
+logs/
+outputs/
+checkpoints/
+dist/
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.mp4
+*.gif
+wandb/
+tensorboard/
+
+# LaTeX build artifacts (keep report/*.tex and report/figures/* tracked)
+report/*.aux
+report/*.log
+report/*.out
+report/*.toc
+report/*.bbl
+report/*.blg
+report/*.fls
+report/*.fdb_latexmk
+report/*.synctex.gz
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
