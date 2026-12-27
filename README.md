@@ -4,10 +4,22 @@ Course project for **Autonomous Car Racing** in Gymnasium `CarRacing-v3` (contin
 
 We develop, train, and compare two distinct reinforcement learning algorithms under identical testing conditions, including visual domain randomization (`domain_randomize=True`):
 
-1. **IMPALA CNN + GRU + Recurrent PPO (`impala_gru_rppo`)**: Model-free on-policy recurrent RL.
-2. **Compact R2-Dreamer (`compact_r2dreamer`)**: Decoder-free, augmentation-free model-based RL world model.
+1. **IMPALA CNN + GRU + Recurrent PPO (`impala_gru_rppo`)**: Model-free on-policy recurrent RL (98.3% randomized completion).
+2. **Compact R2-Dreamer (`compact_r2dreamer`)**: Decoder-free, augmentation-free model-based RL world model (93.6% randomized completion in 12.9x fewer frames).
 
-See [PROJECT_DESCRIPTION.md](PROJECT_DESCRIPTION.md) for assignment requirements and [PLAN.md](PLAN.md) for the end-to-end implementation, evaluation, and delivery plan.
+| Validation Track (Seed 1000) | Held-Out Test Track (Seed 2000) |
+| :---: | :---: |
+| ![Final models on validation seed 1000](docs/media/final_val_seed1000.gif) | ![Final models on test seed 2000](docs/media/final_test_seed2000.gif) |
+| RPPO `96.2%` (`R=886.0`) · R2-Dreamer `96.9%` (`R=887.9`) | RPPO `98.3%` (`R=908.7`) · R2-Dreamer `92.6%` (`R=859.9`) |
+
+## Final Test Results (20 Unseen Tracks, Seeds 2000-2019)
+
+| Algorithm | Standard (% / R) | Randomized (% / R) | Strict Full (% / R) | Frames | Wall Time | CPU / GPU Lat. |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `impala_gru_rppo` | 94.6 / 860.6 | **98.3** / **892.2** | **98.3** / **892.2** | 9.41M | 9.19h | 2.35 / 2.77 ms |
+| `compact_r2dreamer` | 92.9 / 830.5 | 93.6 / 836.1 | 93.6 / 836.1 | **0.73M** | **3.60h** | **2.23** / 3.29 ms |
+
+See [report/report.pdf](report/report.pdf) for the two-page report, [docs/exploration/combined_research_report.md](docs/exploration/combined_research_report.md) for the full research log, [PROJECT_DESCRIPTION.md](PROJECT_DESCRIPTION.md) for assignment requirements, and [PLAN.md](PLAN.md) for the implementation plan.
 
 ## Repository Layout
 

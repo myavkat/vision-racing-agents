@@ -29,6 +29,7 @@ docs/exploration/**/checkpoints/
 *.onnx
 *.mp4
 *.gif
+!docs/media/*.gif
 wandb/
 tensorboard/
 
