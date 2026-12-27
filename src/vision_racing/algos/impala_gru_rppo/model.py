@@ -509,6 +509,7 @@ class ImpalaGruRppo(nn.Module):
         prev_actions: torch.Tensor,
         hidden0: torch.Tensor,
         reset_mask: torch.Tensor | None = None,
+        detach_critic: bool = False,
     ) -> SequenceOutput:
         """Unroll contiguous chunks with exact done-masked GRU state resets.
 
@@ -576,7 +577,8 @@ class ImpalaGruRppo(nn.Module):
             hidden = self.gru(gru_input, hidden[0]).unsqueeze(0)
             flat_hidden = hidden[0]
             params_steps.append(self.actor(flat_hidden))
-            value_steps.append(self.critic(flat_hidden).squeeze(-1))
+            critic_in = flat_hidden.detach() if detach_critic else flat_hidden
+            value_steps.append(self.critic(critic_in).squeeze(-1))
         return SequenceOutput(
             actor_params=torch.stack(params_steps, dim=1),
             values=torch.stack(value_steps, dim=1),

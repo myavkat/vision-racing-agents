@@ -176,12 +176,12 @@ def test_config_defaults_validation_and_yaml_roundtrip() -> None:
     assert loaded.model.kl_dyn_scale == pytest.approx(0.5)
     assert loaded.model.kl_rep_scale == pytest.approx(0.1)
     assert loaded.model.barlow_lambda == pytest.approx(0.0005)
-    assert loaded.model.r2_loss_coef == pytest.approx(0.05)
+    assert loaded.model.r2_loss_coef == pytest.approx(0.005)
     assert "r2_projector_dim" not in yaml_cfg
     assert loaded.batch_size == 16
     assert loaded.batch_length == 32
-    assert loaded.train_ratio == 32
-    assert loaded.replay_capacity_frames == 250000
+    assert loaded.train_ratio == 64
+    assert loaded.replay_capacity_frames == 500000
     assert loaded.horizon == 15
     assert loaded.gamma == pytest.approx(0.99)
     assert loaded.lam == pytest.approx(0.95)
@@ -741,6 +741,7 @@ def test_actor_gradient_flows_through_target_critic_bootstrap() -> None:
         return_norm_low_percentile=5.0,
         return_norm_high_percentile=95.0,
         return_norm_momentum=0.5,
+        actor_mode="dynamics",
     )
     gen_state = torch.Generator().manual_seed(21)
     batch = 3
@@ -1233,7 +1234,7 @@ def test_tiny_trainer_smoke_real_env_cpu(tmp_path: Path) -> None:
     assert summary["timing"]["wall_time_s"] > 0.0
     assert summary["peak_vram_mib"] == 0.0
     assert summary["params"]["inference"] == 5_078_500
-    assert summary["params"]["training_total"] == 7_146_594
+    assert summary["params"]["training_total"] == 7_768_930
 
     metrics_path = run_dir / "metrics.jsonl"
     summary_path = run_dir / "summary.json"

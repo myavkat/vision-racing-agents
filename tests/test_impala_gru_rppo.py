@@ -460,7 +460,7 @@ def test_config_yaml_matches_defaults() -> None:
     assert cfg.minibatch_chunks == 8 and cfg.epochs == 4
     assert cfg.gamma == 0.99 and cfg.gae_lambda == 0.95 and cfg.clip_coef == 0.2
     assert cfg.clip_vf == 0.2 and cfg.vf_coef == 0.5
-    assert cfg.ent_coef_start == 0.005 and cfg.ent_coef_end == 0.001
+    assert cfg.ent_coef_start == 0.01 and cfg.ent_coef_end == 0.002
     assert cfg.lr_start == 3e-4 and cfg.lr_end == 3e-5
     assert cfg.max_grad_norm == 0.5 and cfg.adam_eps == 1e-5
     assert cfg.spatial_size == 64
@@ -469,7 +469,7 @@ def test_config_yaml_matches_defaults() -> None:
     assert cfg.embed_dim == 256 and cfg.hidden_dim == 256
     assert cfg.randomize_fraction == 0.8 and cfg.lap_complete_percent == 0.95
     assert cfg.stall_enabled is True and cfg.stall_min_step == 50
-    assert cfg.stall_no_reward_steps == 100 and cfg.stall_min_cum_reward == -25.0
+    assert cfg.stall_no_reward_steps == 40 and cfg.stall_min_cum_reward == -25.0
     assert cfg.export_interval_updates == 50 and cfg.log_interval == 1
 
 

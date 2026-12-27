@@ -684,21 +684,17 @@ def render_aggregate(args: argparse.Namespace) -> None:
                         _world_to_screen(float(x), float(y), cam_cx, cam_cy, cam_scale)
                         for x, y in tr.positions[start : ti + 1 : 2]
                     ]
-                    trail_alpha = 200 if is_leader else (95 if is_top3 else 45)
-                    tcol = (
-                        (34, 197, 94, trail_alpha)
-                        if is_leader
-                        else (*tr.color, trail_alpha)
-                    )
+                    trail_alpha = 220 if is_leader else (95 if is_top3 else 45)
+                    tcol = (*tr.color, trail_alpha)
                     pygame.draw.lines(
                         ghost_layer, tcol, False, tpts, 3 if is_leader else 1
                     )
 
-                # Car body: Yosh-style solid bright green leader over translucent ghosts
+                # Car body: keep static per-run color; highlight leader with full opacity + outline
                 wx, wy = float(tr.positions[ti, 0]), float(tr.positions[ti, 1])
                 ang = float(tr.angles[ti])
                 if is_leader:
-                    body = (34, 197, 94, 255)
+                    body = (*tr.color, 255)
                     outline = (248, 250, 252, 255)
                 elif is_top3:
                     body = (*tr.color, 185)
@@ -714,7 +710,10 @@ def render_aggregate(args: argparse.Namespace) -> None:
             sec = t / float(args.fps)
             hud_bg = pygame.Surface((260, 128), pygame.SRCALPHA)
             hud_bg.fill((12, 16, 22, 185))
-            hud_bg.blit(f_big.render(f"{best_comp:4.1f}%", True, (34, 197, 94)), (16, 8))
+            hud_bg.blit(
+                f_big.render(f"{best_comp:4.1f}%", True, traces[best_idx].color),
+                (16, 8),
+            )
             hud_bg.blit(
                 f_med.render(f"t={sec:5.2f}s  step {t:04d}", True, (248, 250, 252)), (18, 64)
             )
@@ -738,9 +737,11 @@ def render_aggregate(args: argparse.Namespace) -> None:
             for r in range(board_rows):
                 comp, rew, idx, _ = scores[r]
                 tr = traces[idx]
-                swatch = (34, 197, 94) if r == 0 else tr.color
+                swatch = tr.color
                 ry = 30 + r * 22
                 pygame.draw.rect(board, swatch, (12, ry + 3, 10, 10))
+                if r == 0:
+                    pygame.draw.rect(board, (248, 250, 252), (11, ry + 2, 12, 12), 1)
                 line = f"#{r + 1} {tr.label[:14]:14s} {comp:4.1f}%  {rew:5.1f}"
                 board.blit(f_lbl.render(line, True, (240, 244, 248)), (28, ry))
             canvas.blit(board, (18, 18))

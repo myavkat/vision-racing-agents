@@ -19,8 +19,15 @@ randomize_fraction: 0.8
 lap_complete_percent: 0.95
 stall_enabled: true
 stall_min_step: 50
-stall_no_reward_steps: 100
+stall_no_reward_steps: 60
 stall_min_cum_reward: -25.0
+track_repeat: 5
+offtrack_penalty_coef: 0.01
+offtrack_exp_scale: 0.12
+loiter_penalty: 0.05
+loiter_window: 30
+loiter_min_disp: 12.0
+loiter_min_step: 40
 
 # Encoder / RSSM architecture
 cnn_channels: [32, 64, 64, 128]
@@ -39,7 +46,7 @@ kl_rep_scale: 0.1
 # R2-Dreamer Barlow Twins redundancy reduction (single posterior projector
 # state_dim -> total_embed_dim paired with detached encoder embed on all B*T tokens)
 barlow_lambda: 0.0005      # off-diagonal decorrelation weight balanced for D=1152
-r2_loss_coef: 0.05         # weight of Barlow loss in the total WM loss
+r2_loss_coef: 0.005        # reduced from 0.05 so Barlow doesn't drown reward/KL losses
 
 # Reward / continue / critic twohot targets (symlog-spaced bins on [-20, 20])
 reward_bins: 255
@@ -49,8 +56,8 @@ symlog_max: 20.0
 twohot_unimix: 0.01
 reward_loss_coef: 1.0
 continue_loss_coef: 1.0
-actor_log_std_min: -5.0
-actor_log_std_max: 2.0
+actor_log_std_min: -2.3
+actor_log_std_max: 0.0
 
 # Latent imagination actor-critic
 horizon: 15
@@ -64,19 +71,22 @@ return_norm_momentum: 0.01
 ac_every: 1
 
 # Optimisation
-lr_wm: 3.0e-4
-lr_actor: 3.0e-4
-lr_critic: 3.0e-4
+lr_wm: 1.5e-4
+lr_actor: 1.5e-4
+lr_critic: 1.5e-4
+lr_final_scale: 0.1
 adam_eps: 1e-5
 weight_decay: 0.0
-grad_clip: 10.0
+grad_clip: 5.0
 batch_size: 16
 batch_length: 32
-train_ratio: 32            # collected agent steps per gradient update
-replay_capacity_frames: 250000   # env frames; transitions = frames // action_repeat (~125k)
-pretrain_steps: 64         # minimum collected agent steps before updates (also >= batch_length)
+train_ratio: 64            # collected agent steps per gradient update
+replay_capacity_frames: 500000   # env frames; transitions = frames // action_repeat (~250k)
+pretrain_steps: 256        # minimum collected agent steps before updates (also >= batch_length)
 
 # Budget, logging and export
 total_env_steps: 400000    # nominal env frames budget
 log_interval: 10           # log one metrics.jsonl row per N updates
-export_interval: 0         # if > 0, refresh model_inference.pt every N updates (final always)
+export_interval: 1000      # larger step size than RPPO (19.4 MiB inference checkpoint)
+save_snapshots: true
+save_full_checkpoints: true

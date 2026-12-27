@@ -90,8 +90,23 @@ class TrainerConfig:
     stall_min_step: int = 50
     stall_no_reward_steps: int = 100
     stall_min_cum_reward: float = -25.0
+    track_repeat: int = 1
+    offtrack_penalty_coef: float = 0.0
+    offtrack_exp_scale: float = 0.25
+    loiter_penalty: float = 0.0
+    loiter_window: int = 30
+    loiter_min_disp: float = 12.0
+    loiter_min_step: int = 40
     export_interval_updates: int = 50
+    save_snapshots: bool = False
+    save_full_checkpoints: bool = False
     log_interval: int = 1
+    init_actor_from: str = ""
+    resume_from: str = ""
+    reset_optimizer: bool = False
+    critic_warmup_updates: int = 0
+    detach_critic: bool = False
+    huber_critic_delta: float = 0.0
 
 
 _INT_FIELDS = frozenset(
@@ -109,8 +124,12 @@ _INT_FIELDS = frozenset(
         "hidden_dim",
         "stall_min_step",
         "stall_no_reward_steps",
+        "track_repeat",
+        "loiter_window",
+        "loiter_min_step",
         "export_interval_updates",
         "log_interval",
+        "critic_warmup_updates",
     }
 )
 _FLOAT_FIELDS = frozenset(
@@ -129,10 +148,33 @@ _FLOAT_FIELDS = frozenset(
         "randomize_fraction",
         "lap_complete_percent",
         "stall_min_cum_reward",
+        "offtrack_penalty_coef",
+        "offtrack_exp_scale",
+        "loiter_penalty",
+        "loiter_min_disp",
+        "huber_critic_delta",
     }
 )
-_BOOL_FIELDS = frozenset({"stall_enabled"})
-_STR_FIELDS = frozenset({"device", "run_dir", "vector_mode", "action_mode", "dist"})
+_BOOL_FIELDS = frozenset(
+    {
+        "stall_enabled",
+        "save_snapshots",
+        "save_full_checkpoints",
+        "reset_optimizer",
+        "detach_critic",
+    }
+)
+_STR_FIELDS = frozenset(
+    {
+        "device",
+        "run_dir",
+        "vector_mode",
+        "action_mode",
+        "dist",
+        "init_actor_from",
+        "resume_from",
+    }
+)
 _FIELD_NAMES = frozenset(field.name for field in fields(TrainerConfig))
 _STAT_KEYS = (
     "loss",
@@ -276,10 +318,24 @@ def validate_config(config: TrainerConfig) -> None:
         raise ValueError("stall_min_step must be >= 0")
     if config.stall_no_reward_steps < 1:
         raise ValueError("stall_no_reward_steps must be >= 1")
+    if config.track_repeat < 1:
+        raise ValueError("track_repeat must be >= 1")
+    if config.offtrack_penalty_coef < 0.0:
+        raise ValueError("offtrack_penalty_coef must be >= 0")
+    if config.offtrack_exp_scale < 0.0:
+        raise ValueError("offtrack_exp_scale must be >= 0")
+    if config.loiter_penalty < 0.0:
+        raise ValueError("loiter_penalty must be >= 0")
+    if config.loiter_window < 2:
+        raise ValueError("loiter_window must be >= 2")
+    if config.loiter_min_disp < 0.0:
+        raise ValueError("loiter_min_disp must be >= 0")
     if config.export_interval_updates < 1:
         raise ValueError("export_interval_updates must be >= 1")
     if config.log_interval < 1:
         raise ValueError("log_interval must be >= 1")
+    if config.critic_warmup_updates < 0:
+        raise ValueError("critic_warmup_updates must be >= 0")
 
 
 def resolve_device(spec: str) -> torch.device:
@@ -354,9 +410,34 @@ def train(config: TrainerConfig | Mapping[str, Any] | None = None) -> dict[str, 
         dist=cfg.dist,
         action_repeat=cfg.action_repeat,
     ).to(device=device, dtype=torch.float32)
-    optimizer = torch.optim.Adam(
-        model.parameters(), lr=cfg.lr_start, eps=cfg.adam_eps
-    )
+    if cfg.resume_from:
+        ckpt = torch.load(cfg.resume_from, map_location=device, weights_only=False)
+        model.load_state_dict(ckpt["model_state_dict"])
+        optimizer = torch.optim.Adam(
+            model.parameters(), lr=cfg.lr_start, eps=cfg.adam_eps
+        )
+        if not cfg.reset_optimizer:
+            optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+        print(
+            f"Resumed full checkpoint from {cfg.resume_from} "
+            f"(update={ckpt.get('update', '?')}, env_frames={ckpt.get('env_frames', '?')}, "
+            f"reset_optimizer={cfg.reset_optimizer})",
+            flush=True,
+        )
+    else:
+        if cfg.init_actor_from:
+            ckpt = torch.load(cfg.init_actor_from, map_location=device, weights_only=False)
+            state = ckpt.get("state_dict", ckpt)
+            missing, unexpected = model.load_state_dict(state, strict=False)
+            print(
+                f"Initialized weights from {cfg.init_actor_from} "
+                f"(missing={len(missing)}, unexpected={len(unexpected)}, "
+                f"critic_warmup={cfg.critic_warmup_updates})",
+                flush=True,
+            )
+        optimizer = torch.optim.Adam(
+            model.parameters(), lr=cfg.lr_start, eps=cfg.adam_eps
+        )
     extractor = FeatureExtractor(cfg.spatial_size)
 
     model_params = int(sum(p.numel() for p in model.parameters()))
@@ -377,6 +458,13 @@ def train(config: TrainerConfig | Mapping[str, Any] | None = None) -> dict[str, 
         stall_min_step=cfg.stall_min_step,
         stall_no_reward_steps=cfg.stall_no_reward_steps,
         stall_min_cum_reward=cfg.stall_min_cum_reward,
+        track_repeat=cfg.track_repeat,
+        offtrack_penalty_coef=cfg.offtrack_penalty_coef,
+        offtrack_exp_scale=cfg.offtrack_exp_scale,
+        loiter_penalty=cfg.loiter_penalty,
+        loiter_window=cfg.loiter_window,
+        loiter_min_disp=cfg.loiter_min_disp,
+        loiter_min_step=cfg.loiter_min_step,
     )
 
     spatial_buf = torch.empty(
@@ -437,6 +525,10 @@ def train(config: TrainerConfig | Mapping[str, Any] | None = None) -> dict[str, 
         ep_lengths = np.zeros(num_envs, dtype=np.int64)
 
         for update_idx in range(num_updates):
+            warmup = update_idx < cfg.critic_warmup_updates
+            if cfg.critic_warmup_updates > 0 and update_idx in (0, cfg.critic_warmup_updates):
+                for name, param in model.named_parameters():
+                    param.requires_grad = (not warmup) or name.startswith("critic")
             progress = update_idx / (num_updates - 1) if num_updates > 1 else 0.0
             lr = _linear_value(cfg.lr_start, cfg.lr_end, progress)
             ent_coef = _linear_value(cfg.ent_coef_start, cfg.ent_coef_end, progress)
@@ -580,7 +672,12 @@ def train(config: TrainerConfig | Mapping[str, Any] | None = None) -> dict[str, 
                     reset_mask_mb = reset_mask_mb.to(device=device)
 
                     seq_out = model.forward_sequence(
-                        spatial_mb, hud_mb, prev_mb, hidden0_mb, reset_mask_mb
+                        spatial_mb,
+                        hud_mb,
+                        prev_mb,
+                        hidden0_mb,
+                        reset_mask_mb,
+                        detach_critic=cfg.detach_critic and update_idx >= cfg.critic_warmup_updates,
                     )
                     dist = model.make_distribution(seq_out.actor_params)
                     new_log_prob = dist.log_prob(actions_mb)
@@ -595,7 +692,11 @@ def train(config: TrainerConfig | Mapping[str, Any] | None = None) -> dict[str, 
                         -adv_mb * ratio,
                         -adv_mb * ratio.clamp(1.0 - cfg.clip_coef, 1.0 + cfg.clip_coef),
                     ).mean()
-                    if cfg.clip_vf > 0.0:
+                    if cfg.huber_critic_delta > 0.0:
+                        value_loss = torch.nn.functional.huber_loss(
+                            new_values, returns_mb, delta=float(cfg.huber_critic_delta)
+                        )
+                    elif cfg.clip_vf > 0.0:
                         clipped_values = old_values_mb + (
                             new_values - old_values_mb
                         ).clamp(-cfg.clip_vf, cfg.clip_vf)
@@ -606,7 +707,10 @@ def train(config: TrainerConfig | Mapping[str, Any] | None = None) -> dict[str, 
                     else:
                         value_loss = 0.5 * (new_values - returns_mb).pow(2).mean()
                     entropy_mean = entropy.mean()
-                    loss = policy_loss - ent_coef * entropy_mean + cfg.vf_coef * value_loss
+                    if update_idx < cfg.critic_warmup_updates:
+                        loss = cfg.vf_coef * value_loss
+                    else:
+                        loss = policy_loss - ent_coef * entropy_mean + cfg.vf_coef * value_loss
 
                     finite_ok = (
                         torch.isfinite(new_log_prob).all()
@@ -621,9 +725,25 @@ def train(config: TrainerConfig | Mapping[str, Any] | None = None) -> dict[str, 
 
                     optimizer.zero_grad(set_to_none=True)
                     loss.backward()
-                    grad_norm_raw = torch.nn.utils.clip_grad_norm_(
-                        model.parameters(), cfg.max_grad_norm
-                    )
+                    if cfg.detach_critic:
+                        policy_params = [
+                            p
+                            for n, p in model.named_parameters()
+                            if not n.startswith("critic")
+                        ]
+                        critic_params = [
+                            p
+                            for n, p in model.named_parameters()
+                            if n.startswith("critic")
+                        ]
+                        grad_norm_raw = torch.nn.utils.clip_grad_norm_(
+                            policy_params, cfg.max_grad_norm
+                        )
+                        torch.nn.utils.clip_grad_norm_(critic_params, cfg.max_grad_norm)
+                    else:
+                        grad_norm_raw = torch.nn.utils.clip_grad_norm_(
+                            model.parameters(), cfg.max_grad_norm
+                        )
                     grad_norm = torch.as_tensor(
                         grad_norm_raw, dtype=torch.float32, device=device
                     )
@@ -728,6 +848,25 @@ def train(config: TrainerConfig | Mapping[str, Any] | None = None) -> dict[str, 
             ):
                 export_start = time.perf_counter()
                 save_inference_model(model, export_path)
+                if cfg.save_snapshots:
+                    snap_dir = run_dir / "checkpoints"
+                    snap_dir.mkdir(parents=True, exist_ok=True)
+                    save_inference_model(model, snap_dir / f"u{update_idx + 1:04d}.pt")
+                if cfg.save_full_checkpoints:
+                    full_dir = run_dir / "train_checkpoints"
+                    full_dir.mkdir(parents=True, exist_ok=True)
+                    full_payload = {
+                        "model_state_dict": model.state_dict(),
+                        "optimizer_state_dict": optimizer.state_dict(),
+                        "update": update_idx + 1,
+                        "env_frames": env_frames,
+                        "agent_steps": agent_steps,
+                        "lr": float(lr),
+                        "ent_coef": float(ent_coef),
+                        "config": {f.name: getattr(cfg, f.name) for f in fields(cfg)},
+                    }
+                    torch.save(full_payload, full_dir / f"u{update_idx + 1:04d}.pt")
+                    torch.save(full_payload, run_dir / "train_latest.pt")
                 total_export_time += time.perf_counter() - export_start
     finally:
         envs.close()

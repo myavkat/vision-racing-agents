@@ -63,7 +63,9 @@ from vision_racing.algos.compact_r2dreamer.model import (  # noqa: E402
 from vision_racing.algos.compact_r2dreamer.rssm import RSSMState  # noqa: E402
 from vision_racing.envs.wrappers import (  # noqa: E402
     make_training_env,
+    make_training_vec_env,
     map_policy_action,
+    map_policy_action_batch,
     reset_training_env,
 )
 from vision_racing.eval.benchmark import hardware_specs  # noqa: E402
@@ -118,6 +120,13 @@ class TrainConfig:
     stall_min_step: int = 50
     stall_no_reward_steps: int = 100
     stall_min_cum_reward: float = -25.0
+    track_repeat: int = 1
+    offtrack_penalty_coef: float = 0.0
+    offtrack_exp_scale: float = 0.25
+    loiter_penalty: float = 0.0
+    loiter_window: int = 30
+    loiter_min_disp: float = 12.0
+    loiter_min_step: int = 40
     horizon: int = 15
     gamma: float = 0.99
     lam: float = 0.95
@@ -141,6 +150,18 @@ class TrainConfig:
     total_env_steps: int = 400000
     log_interval: int = 10
     export_interval: int = 0
+    lr_final_scale: float = 1.0
+    save_snapshots: bool = False
+    save_full_checkpoints: bool = False
+    resume_from: str = ""
+    optimizer_type: str = "adam"
+    actor_mode: str = "reinforce"
+    all_states_imagination: bool = True
+    actor_warmup_updates: int = 0
+    resume_wm_critic_only: bool = False
+    slow_critic_reg: bool = False
+    num_envs: int = 1
+    vector_mode: str = "async"
 
     def __post_init__(self) -> None:
         device = str(self.device).lower()
@@ -152,6 +173,18 @@ class TrainConfig:
             raise ValueError("lap_complete_percent must be in (0, 1]")
         if int(self.stall_min_step) < 0 or int(self.stall_no_reward_steps) < 1:
             raise ValueError("stall thresholds must be non-negative (no_reward_steps >= 1)")
+        if int(self.track_repeat) < 1:
+            raise ValueError(f"track_repeat must be >= 1, got {self.track_repeat}")
+        if float(self.offtrack_penalty_coef) < 0.0:
+            raise ValueError(
+                f"offtrack_penalty_coef must be >= 0, got {self.offtrack_penalty_coef}"
+            )
+        if float(self.offtrack_exp_scale) < 0.0:
+            raise ValueError(f"offtrack_exp_scale must be >= 0, got {self.offtrack_exp_scale}")
+        if float(self.loiter_penalty) < 0.0:
+            raise ValueError(f"loiter_penalty must be >= 0, got {self.loiter_penalty}")
+        if int(self.loiter_window) < 2:
+            raise ValueError(f"loiter_window must be >= 2, got {self.loiter_window}")
         if int(self.horizon) < 1:
             raise ValueError(f"horizon must be >= 1, got {self.horizon}")
         if not 0.0 <= float(self.gamma) <= 1.0:
@@ -191,6 +224,10 @@ class TrainConfig:
             raise ValueError("log_interval must be >= 1")
         if int(self.export_interval) < 0:
             raise ValueError("export_interval must be >= 0")
+        if str(self.actor_mode) not in ("reinforce", "dynamics"):
+            raise ValueError(
+                f"actor_mode must be 'reinforce' or 'dynamics', got {self.actor_mode!r}"
+            )
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any] | None) -> TrainConfig:
@@ -212,6 +249,9 @@ class TrainConfig:
             "seed",
             "stall_min_step",
             "stall_no_reward_steps",
+            "track_repeat",
+            "loiter_window",
+            "loiter_min_step",
             "horizon",
             "ac_every",
             "batch_size",
@@ -222,11 +262,17 @@ class TrainConfig:
             "total_env_steps",
             "log_interval",
             "export_interval",
+            "actor_warmup_updates",
+            "num_envs",
         }
         float_keys = {
             "randomize_fraction",
             "lap_complete_percent",
             "stall_min_cum_reward",
+            "offtrack_penalty_coef",
+            "offtrack_exp_scale",
+            "loiter_penalty",
+            "loiter_min_disp",
             "gamma",
             "lam",
             "ent_coef",
@@ -240,6 +286,7 @@ class TrainConfig:
             "adam_eps",
             "weight_decay",
             "grad_clip",
+            "lr_final_scale",
         }
         kwargs: dict[str, Any] = {}
         for key in train_keys:
@@ -254,9 +301,15 @@ class TrainConfig:
                     kwargs[key] = int(value)
                 elif key in float_keys:
                     kwargs[key] = float(value)
-                elif key == "amp":
-                    kwargs[key] = bool(value)
-                elif key == "stall_enabled":
+                elif key in (
+                    "amp",
+                    "stall_enabled",
+                    "save_snapshots",
+                    "save_full_checkpoints",
+                    "all_states_imagination",
+                    "resume_wm_critic_only",
+                    "slow_critic_reg",
+                ):
                     kwargs[key] = bool(value)
                 else:
                     kwargs[key] = value
@@ -515,6 +568,45 @@ class EpisodeReplayBuffer:
             self.total_stored -= evicted.length
         return meta
 
+    def add_completed_episode(
+        self, ep: EpisodeBuffer, terminal_rgb: np.ndarray, terminal_hud: np.ndarray
+    ) -> dict[str, Any]:
+        """Finalize and ingest a completed episode buffer from a parallel env stream."""
+        if len(ep) == 0:
+            raise RuntimeError("Cannot finish an empty episode buffer")
+        ep.append(
+            np.asarray(terminal_rgb, dtype=np.uint8),
+            np.asarray(terminal_hud, dtype=np.float32),
+            np.zeros(self.action_dim, dtype=np.float32),
+            0.0,
+            False,
+        )
+        ep.finalize()
+        rewards = ep.get_range("reward", 0, ep.length)
+        meta = dict(ep.meta)
+        meta.update(
+            {
+                "episode_id": int(self.completed_episodes),
+                "length": int(ep.length),
+                "transitions": int(ep.length - 1),
+                "return": float(np.sum(rewards, dtype=np.float64)),
+                "completed": True,
+            }
+        )
+        ep.meta = meta
+        self.completed.append(ep)
+        self.total_stored += ep.length
+        self.completed_episodes += 1
+        if bool(meta.get("randomized", False)):
+            self.randomized_episodes += 1
+        else:
+            self.default_episodes += 1
+        self.episode_summaries.append(dict(meta))
+        while self.total_stored > self.capacity_transitions and len(self.completed) > 0:
+            evicted = self.completed.popleft()
+            self.total_stored -= evicted.length
+        return meta
+
     def _eligible_episodes(self, batch_length: int) -> list[EpisodeBuffer]:
         episodes = [ep for ep in self.completed if ep.length >= batch_length]
         if self.current.length >= batch_length:
@@ -622,10 +714,18 @@ class MixedTrainingEnv:
         stall_min_step: int = 50,
         stall_no_reward_steps: int = 100,
         stall_min_cum_reward: float = -25.0,
+        track_repeat: int = 1,
+        offtrack_penalty_coef: float = 0.0,
+        offtrack_exp_scale: float = 0.25,
+        loiter_penalty: float = 0.0,
+        loiter_window: int = 30,
+        loiter_min_disp: float = 12.0,
+        loiter_min_step: int = 40,
     ) -> None:
         if not 0.0 <= float(randomize_fraction) <= 1.0:
             raise ValueError(f"randomize_fraction must be in [0, 1], got {randomize_fraction}")
         self.randomize_fraction = float(randomize_fraction)
+        self.track_repeat = max(1, int(track_repeat))
         common: dict[str, Any] = {
             "action_mode": action_mode,
             "action_repeat": action_repeat,
@@ -634,6 +734,12 @@ class MixedTrainingEnv:
             "stall_min_step": stall_min_step,
             "stall_no_reward_steps": stall_no_reward_steps,
             "stall_min_cum_reward": stall_min_cum_reward,
+            "offtrack_penalty_coef": offtrack_penalty_coef,
+            "offtrack_exp_scale": offtrack_exp_scale,
+            "loiter_penalty": loiter_penalty,
+            "loiter_window": loiter_window,
+            "loiter_min_disp": loiter_min_disp,
+            "loiter_min_step": loiter_min_step,
         }
         self.env_random = make_training_env(domain_randomize=True, **common)
         self.env_default = make_training_env(domain_randomize=False, **common)
@@ -652,7 +758,7 @@ class MixedTrainingEnv:
         else:
             use_random = bool(rng.random() < self.randomize_fraction)
         env = self.env_random if use_random else self.env_default
-        env_seed = int(seed) + int(self.episode_counter)
+        env_seed = int(seed) + (int(self.episode_counter) // self.track_repeat)
         self.episode_counter += 1
         obs, info = reset_training_env(env, seed=env_seed, randomize=use_random)
         self.active_env = env
@@ -807,89 +913,216 @@ def compute_actor_critic_losses(
     try:
         state = RSSMState(start_state.deter.detach(), start_state.stoch.detach())
         horizon = int(train_cfg.horizon)
-        log_probs: list[torch.Tensor] = []
-        entropies: list[torch.Tensor] = []
-        rewards: list[torch.Tensor] = []
-        conts: list[torch.Tensor] = []
-        online_logits: list[torch.Tensor] = []
-        target_values: list[torch.Tensor] = []
-        for _ in range(horizon):
-            features = state.features()
-            dist = actor.distribution(features)
-            action = dist.rsample(generator=generator)
-            log_prob = dist.log_prob(action)
-            entropy = dist.entropy()
-            detached_features = features.detach()
-            online_logits_k = critic(detached_features)
-            # Keep features attached so bootstrapped target values deliver
-            # gradients through RSSM.img_step and actor.rsample to the actor.
-            target_value_k = twohot_expect(
-                target_critic(features),
+        if str(train_cfg.actor_mode) == "reinforce":
+            feat_list: list[torch.Tensor] = []
+            raw_act_list: list[torch.Tensor] = []
+            rewards: list[torch.Tensor] = []
+            conts: list[torch.Tensor] = []
+            target_values: list[torch.Tensor] = []
+            with torch.no_grad():
+                for _ in range(horizon):
+                    features_k = state.features().detach()
+                    mean_k, log_std_k = actor.forward(features_k)
+                    loc_k = torch.tanh(mean_k)
+                    std_k = torch.exp(log_std_k)
+                    noise_k = torch.randn(
+                        loc_k.shape,
+                        generator=generator,
+                        device=loc_k.device,
+                        dtype=loc_k.dtype,
+                    )
+                    raw_action_k = (loc_k + std_k * noise_k).detach()
+                    action_k = raw_action_k.clamp(-1.0, 1.0)
+                    target_value_k = twohot_expect(
+                        target_critic(features_k),
+                        bins=model_cfg.critic_bins,
+                        symlog_min=model_cfg.symlog_min,
+                        symlog_max=model_cfg.symlog_max,
+                    )
+                    env_action_k = map_policy_action_torch(action_k, model_cfg.action_mode)
+                    next_state, _prior_probs = world_model.rssm.img_step(
+                        state, env_action_k, generator=generator
+                    )
+                    next_features = next_state.features()
+                    reward_k = twohot_expect(
+                        world_model.reward_head(next_features),
+                        bins=model_cfg.reward_bins,
+                        symlog_min=model_cfg.symlog_min,
+                        symlog_max=model_cfg.symlog_max,
+                    )
+                    cont_k = torch.sigmoid(world_model.continue_head(next_features))
+                    feat_list.append(features_k)
+                    raw_act_list.append(raw_action_k)
+                    rewards.append(reward_k)
+                    conts.append(cont_k)
+                    target_values.append(target_value_k)
+                    state = RSSMState(next_state.deter.detach(), next_state.stoch.detach())
+                bootstrap = twohot_expect(
+                    target_critic(state.features()),
+                    bins=model_cfg.critic_bins,
+                    symlog_min=model_cfg.symlog_min,
+                    symlog_max=model_cfg.symlog_max,
+                )
+                target_values.append(bootstrap)
+                target_values_detached = torch.stack(target_values, dim=1)
+                rewards_t = torch.stack(rewards, dim=1)
+                conts_t = torch.stack(conts, dim=1)
+                weights = imagination_discount_weights(conts_t, float(train_cfg.gamma))
+                running = target_values_detached[:, horizon]
+                return_list: list[torch.Tensor] = []
+                for k in range(horizon - 1, -1, -1):
+                    running = rewards_t[:, k] + float(train_cfg.gamma) * conts_t[:, k] * (
+                        (1.0 - float(train_cfg.lam)) * target_values_detached[:, k + 1]
+                        + float(train_cfg.lam) * running
+                    )
+                    return_list.append(running)
+                returns_detached = torch.stack(return_list[::-1], dim=1)
+                return_normalizer.update(returns_detached)
+                assert return_normalizer.low is not None and return_normalizer.high is not None
+                scale = max(1.0, float(return_normalizer.high - return_normalizer.low))
+                normalized_returns = return_normalizer.normalize(returns_detached)
+                features_t = torch.stack(feat_list, dim=1)
+                raw_actions_t = torch.stack(raw_act_list, dim=1)
+
+            online_logits_t = critic(features_t)
+            with torch.no_grad():
+                online_values = twohot_expect(
+                    online_logits_t.detach(),
+                    bins=model_cfg.critic_bins,
+                    symlog_min=model_cfg.symlog_min,
+                    symlog_max=model_cfg.symlog_max,
+                )
+                adv = (returns_detached - online_values) / scale
+                adv = adv - adv.mean()
+
+            mean_all, log_std_all = actor.forward(features_t)
+            dist_all = torch.distributions.Normal(torch.tanh(mean_all), torch.exp(log_std_all))
+            log_prob_all = dist_all.log_prob(raw_actions_t).sum(dim=-1)
+            true_ent = dist_all.entropy().sum(dim=-1)
+            entropy_mean = true_ent.mean()
+            weighted_entropy = (weights * true_ent).mean()
+            actor_loss = -(weights * adv * log_prob_all).mean() - float(
+                train_cfg.ent_coef
+            ) * weighted_entropy
+
+            critic_ce = twohot_cross_entropy(
+                online_logits_t,
+                returns_detached,
+                bins=model_cfg.critic_bins,
+                symlog_min=model_cfg.symlog_min,
+                symlog_max=model_cfg.symlog_max,
+                unimix=model_cfg.twohot_unimix,
+            )
+            if bool(train_cfg.slow_critic_reg):
+                critic_reg = twohot_cross_entropy(
+                    online_logits_t,
+                    target_values_detached[:, :-1],
+                    bins=model_cfg.critic_bins,
+                    symlog_min=model_cfg.symlog_min,
+                    symlog_max=model_cfg.symlog_max,
+                    unimix=model_cfg.twohot_unimix,
+                )
+                critic_loss = (weights * (critic_ce + critic_reg)).mean()
+            else:
+                critic_loss = (weights * critic_ce).mean()
+            log_prob_t = log_prob_all.detach()
+            returns = returns_detached
+            target_values_t = target_values_detached
+        else:
+            log_probs: list[torch.Tensor] = []
+            entropies: list[torch.Tensor] = []
+            rewards = []
+            conts = []
+            online_logits: list[torch.Tensor] = []
+            target_values = []
+            for _ in range(horizon):
+                features = state.features()
+                dist = actor.distribution(features)
+                action = dist.rsample(generator=generator)
+                log_prob = dist.log_prob(action)
+                entropy = dist.entropy()
+                detached_features = features.detach()
+                online_logits_k = critic(detached_features)
+                # Keep features attached so bootstrapped target values deliver
+                # gradients through RSSM.img_step and actor.rsample to the actor.
+                target_value_k = twohot_expect(
+                    target_critic(features),
+                    bins=model_cfg.critic_bins,
+                    symlog_min=model_cfg.symlog_min,
+                    symlog_max=model_cfg.symlog_max,
+                )
+                env_action = map_policy_action_torch(action, model_cfg.action_mode)
+                next_state, _prior_probs = world_model.rssm.img_step(
+                    state, env_action, generator=generator
+                )
+                next_features = next_state.features()
+                reward_k = twohot_expect(
+                    world_model.reward_head(next_features),
+                    bins=model_cfg.reward_bins,
+                    symlog_min=model_cfg.symlog_min,
+                    symlog_max=model_cfg.symlog_max,
+                )
+                cont_k = torch.sigmoid(world_model.continue_head(next_features))
+                log_probs.append(log_prob)
+                entropies.append(entropy)
+                rewards.append(reward_k)
+                conts.append(cont_k)
+                online_logits.append(online_logits_k)
+                target_values.append(target_value_k)
+                state = next_state
+            final_features = state.features()
+            bootstrap = twohot_expect(
+                target_critic(final_features),
                 bins=model_cfg.critic_bins,
                 symlog_min=model_cfg.symlog_min,
                 symlog_max=model_cfg.symlog_max,
             )
-            env_action = map_policy_action_torch(action, model_cfg.action_mode)
-            next_state, _prior_probs = world_model.rssm.img_step(
-                state, env_action, generator=generator
-            )
-            next_features = next_state.features()
-            reward_k = twohot_expect(
-                world_model.reward_head(next_features),
-                bins=model_cfg.reward_bins,
+            target_values.append(bootstrap)
+            target_values_t = torch.stack(target_values, dim=1)
+            rewards_t = torch.stack(rewards, dim=1)
+            conts_t = torch.stack(conts, dim=1)
+            weights = imagination_discount_weights(conts_t, float(train_cfg.gamma))
+            running = target_values_t[:, horizon]
+            return_list = []
+            for k in range(horizon - 1, -1, -1):
+                running = rewards_t[:, k] + float(train_cfg.gamma) * conts_t[:, k] * (
+                    (1.0 - float(train_cfg.lam)) * target_values_t[:, k + 1]
+                    + float(train_cfg.lam) * running
+                )
+                return_list.append(running)
+            returns = torch.stack(return_list[::-1], dim=1)
+            returns_detached = returns.detach()
+            target_values_detached = target_values_t.detach()
+            return_normalizer.update(returns_detached)
+            normalized_returns = return_normalizer.normalize(returns)
+            entropies_t = torch.stack(entropies, dim=1)
+            entropy_mean = entropies_t.mean()
+            weighted_entropy = (weights * entropies_t).mean()
+            actor_loss = -(weights * normalized_returns).mean() - float(
+                train_cfg.ent_coef
+            ) * weighted_entropy
+            online_logits_t = torch.stack(online_logits, dim=1)
+            critic_ce = twohot_cross_entropy(
+                online_logits_t,
+                returns_detached,
+                bins=model_cfg.critic_bins,
                 symlog_min=model_cfg.symlog_min,
                 symlog_max=model_cfg.symlog_max,
+                unimix=model_cfg.twohot_unimix,
             )
-            cont_k = torch.sigmoid(world_model.continue_head(next_features))
-            log_probs.append(log_prob)
-            entropies.append(entropy)
-            rewards.append(reward_k)
-            conts.append(cont_k)
-            online_logits.append(online_logits_k)
-            target_values.append(target_value_k)
-            state = next_state
-        final_features = state.features()
-        bootstrap = twohot_expect(
-            target_critic(final_features),
-            bins=model_cfg.critic_bins,
-            symlog_min=model_cfg.symlog_min,
-            symlog_max=model_cfg.symlog_max,
-        )
-        target_values.append(bootstrap)
-        target_values_t = torch.stack(target_values, dim=1)
-        rewards_t = torch.stack(rewards, dim=1)
-        conts_t = torch.stack(conts, dim=1)
-        weights = imagination_discount_weights(conts_t, float(train_cfg.gamma))
-        running = target_values_t[:, horizon]
-        return_list: list[torch.Tensor] = []
-        for k in range(horizon - 1, -1, -1):
-            running = rewards_t[:, k] + float(train_cfg.gamma) * conts_t[:, k] * (
-                (1.0 - float(train_cfg.lam)) * target_values_t[:, k + 1]
-                + float(train_cfg.lam) * running
-            )
-            return_list.append(running)
-        returns = torch.stack(return_list[::-1], dim=1)
-        returns_detached = returns.detach()
-        target_values_detached = target_values_t.detach()
-        return_normalizer.update(returns_detached)
-        normalized_returns = return_normalizer.normalize(returns)
-        entropies_t = torch.stack(entropies, dim=1)
-        entropy_mean = entropies_t.mean()
-        weighted_entropy = (weights * entropies_t).mean()
-        actor_loss = -(weights * normalized_returns).mean() - float(
-            train_cfg.ent_coef
-        ) * weighted_entropy
-        online_logits_t = torch.stack(online_logits, dim=1)
-        critic_ce = twohot_cross_entropy(
-            online_logits_t,
-            returns_detached,
-            bins=model_cfg.critic_bins,
-            symlog_min=model_cfg.symlog_min,
-            symlog_max=model_cfg.symlog_max,
-            unimix=model_cfg.twohot_unimix,
-        )
-        critic_loss = (weights * critic_ce).mean()
-        log_prob_t = torch.stack(log_probs, dim=1).detach()
+            if bool(train_cfg.slow_critic_reg):
+                critic_reg = twohot_cross_entropy(
+                    online_logits_t,
+                    target_values_detached[:, :-1],
+                    bins=model_cfg.critic_bins,
+                    symlog_min=model_cfg.symlog_min,
+                    symlog_max=model_cfg.symlog_max,
+                    unimix=model_cfg.twohot_unimix,
+                )
+                critic_loss = (weights * (critic_ce + critic_reg)).mean()
+            else:
+                critic_loss = (weights * critic_ce).mean()
+            log_prob_t = torch.stack(log_probs, dim=1).detach()
         assert return_normalizer.low is not None and return_normalizer.high is not None
         stats = {
             "entropy": float(entropy_mean.detach().item()),
@@ -995,6 +1228,30 @@ def _assert_json_finite(row: Mapping[str, Any]) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _make_optimizer(
+    optimizer_type: str,
+    params: Any,
+    lr: float,
+    eps: float,
+    weight_decay: float,
+) -> torch.optim.Optimizer:
+    name = str(optimizer_type).lower().strip()
+    if name == "adam":
+        return torch.optim.Adam(params, lr=lr, eps=eps, weight_decay=weight_decay)
+    if name == "adamw":
+        return torch.optim.AdamW(params, lr=lr, eps=eps, weight_decay=weight_decay)
+    if name == "radam":
+        return torch.optim.RAdam(params, lr=lr, eps=eps, weight_decay=weight_decay)
+    if name == "nadam":
+        return torch.optim.NAdam(params, lr=lr, eps=eps, weight_decay=weight_decay)
+    if name == "rmsprop":
+        return torch.optim.RMSprop(params, lr=lr, eps=eps, weight_decay=weight_decay)
+    raise ValueError(
+        f"Unsupported optimizer_type {optimizer_type!r}; "
+        "expected one of ('adam', 'adamw', 'radam', 'nadam', 'rmsprop')"
+    )
+
+
 class R2DreamerTrainer:
     """Owns models, optimizers, replay buffer, env mix and the training loop."""
 
@@ -1015,19 +1272,22 @@ class R2DreamerTrainer:
             param.requires_grad_(False)
         self.target_critic.eval()
 
-        self.opt_wm = torch.optim.Adam(
+        self.opt_wm = _make_optimizer(
+            config.optimizer_type,
             self.world_model.parameters(),
             lr=float(config.lr_wm),
             eps=float(config.adam_eps),
             weight_decay=float(config.weight_decay),
         )
-        self.opt_actor = torch.optim.Adam(
+        self.opt_actor = _make_optimizer(
+            config.optimizer_type,
             self.actor.parameters(),
             lr=float(config.lr_actor),
             eps=float(config.adam_eps),
             weight_decay=float(config.weight_decay),
         )
-        self.opt_critic = torch.optim.Adam(
+        self.opt_critic = _make_optimizer(
+            config.optimizer_type,
             self.critic.parameters(),
             lr=float(config.lr_critic),
             eps=float(config.adam_eps),
@@ -1061,7 +1321,35 @@ class R2DreamerTrainer:
             stall_min_step=config.stall_min_step,
             stall_no_reward_steps=config.stall_no_reward_steps,
             stall_min_cum_reward=config.stall_min_cum_reward,
+            track_repeat=config.track_repeat,
+            offtrack_penalty_coef=config.offtrack_penalty_coef,
+            offtrack_exp_scale=config.offtrack_exp_scale,
+            loiter_penalty=config.loiter_penalty,
+            loiter_window=config.loiter_window,
+            loiter_min_disp=config.loiter_min_disp,
+            loiter_min_step=config.loiter_min_step,
         )
+        self.vec_envs = None
+        if int(config.num_envs) > 1:
+            self.vec_envs = make_training_vec_env(
+                num_envs=int(config.num_envs),
+                randomize_fraction=config.randomize_fraction,
+                vector_mode=str(config.vector_mode),
+                action_mode=self.model_cfg.action_mode,
+                action_repeat=self.model_cfg.action_repeat,
+                lap_complete_percent=config.lap_complete_percent,
+                stall_enabled=config.stall_enabled,
+                stall_min_step=config.stall_min_step,
+                stall_no_reward_steps=config.stall_no_reward_steps,
+                stall_min_cum_reward=config.stall_min_cum_reward,
+                track_repeat=config.track_repeat,
+                offtrack_penalty_coef=config.offtrack_penalty_coef,
+                offtrack_exp_scale=config.offtrack_exp_scale,
+                loiter_penalty=config.loiter_penalty,
+                loiter_window=config.loiter_window,
+                loiter_min_disp=config.loiter_min_disp,
+                loiter_min_step=config.loiter_min_step,
+            )
 
         self.palette_rng = np.random.default_rng(int(config.seed) + 101)
         self.replay_rng = np.random.default_rng(int(config.seed) + 202)
@@ -1125,10 +1413,58 @@ class R2DreamerTrainer:
                 deterministic=False,
                 generator=self.torch_gen,
             )
-            dist = self.actor.distribution(state.features())
-            policy_action_t = dist.rsample(generator=self.torch_gen)
+            if str(self.cfg.actor_mode) == "reinforce":
+                mean_t, log_std_t = self.actor.forward(state.features())
+                loc_t = torch.tanh(mean_t)
+                std_t = torch.exp(log_std_t)
+                noise_t = torch.randn(
+                    loc_t.shape,
+                    generator=self.torch_gen,
+                    device=loc_t.device,
+                    dtype=loc_t.dtype,
+                )
+                policy_action_t = (loc_t + std_t * noise_t).clamp(-1.0, 1.0)
+            else:
+                dist = self.actor.distribution(state.features())
+                policy_action_t = dist.rsample(generator=self.torch_gen)
         policy_action = policy_action_t.squeeze(0).detach().cpu().numpy().astype(np.float32)
         return policy_action, state.detach(), rgb_np, hud_np
+
+    def _select_actions_batch(
+        self, obs_batch: np.ndarray, state: RSSMState, prev_action: torch.Tensor
+    ) -> tuple[np.ndarray, RSSMState, np.ndarray, np.ndarray]:
+        spatial_np, hud_np = self.extractor.extract_batch(obs_batch)
+        rgb_np = np.stack(
+            [self.extractor.resize_rgb_uint8(obs_batch[i]) for i in range(obs_batch.shape[0])],
+            axis=0,
+        )
+        with torch.no_grad():
+            spatial_t = torch.from_numpy(np.ascontiguousarray(spatial_np)).to(self.device)
+            hud_t = torch.from_numpy(np.ascontiguousarray(hud_np)).to(self.device)
+            embed = self.world_model.encoder(spatial_t, hud_t)["embed"]
+            state, _, _ = self.world_model.rssm.obs_step(
+                state,
+                prev_action,
+                embed,
+                deterministic=False,
+                generator=self.torch_gen,
+            )
+            if str(self.cfg.actor_mode) == "reinforce":
+                mean_t, log_std_t = self.actor.forward(state.features())
+                loc_t = torch.tanh(mean_t)
+                std_t = torch.exp(log_std_t)
+                noise_t = torch.randn(
+                    loc_t.shape,
+                    generator=self.torch_gen,
+                    device=loc_t.device,
+                    dtype=loc_t.dtype,
+                )
+                policy_action_t = (loc_t + std_t * noise_t).clamp(-1.0, 1.0)
+            else:
+                dist = self.actor.distribution(state.features())
+                policy_action_t = dist.rsample(generator=self.torch_gen)
+        policy_actions = policy_action_t.detach().cpu().numpy().astype(np.float32)
+        return policy_actions, state.detach(), rgb_np, hud_np
 
     def _assert_no_grads(self, module: torch.nn.Module, label: str, context: str) -> None:
         for name, param in module.named_parameters():
@@ -1178,7 +1514,7 @@ class R2DreamerTrainer:
 
     # -- updates ------------------------------------------------------------
 
-    def _ac_update(self, start_state: RSSMState) -> dict[str, float]:
+    def _ac_update(self, start_state: RSSMState, update_index: int = 10**9) -> dict[str, float]:
         cfg = self.cfg
         model_cfg = self.model_cfg
         self.actor.train()
@@ -1203,13 +1539,16 @@ class R2DreamerTrainer:
         for key, value in ac["stats"].items():
             stats[key] = _check_finite_float(f"ac_{key}", value)
 
-        grad_actor = self._backward_step(
-            ac["actor_loss"],
-            self.opt_actor,
-            self.scaler_actor,
-            list(self.actor.parameters()),
-            "actor",
-        )
+        if update_index > int(cfg.actor_warmup_updates):
+            grad_actor = self._backward_step(
+                ac["actor_loss"],
+                self.opt_actor,
+                self.scaler_actor,
+                list(self.actor.parameters()),
+                "actor",
+            )
+        else:
+            grad_actor = 0.0
         self._assert_no_grads(self.world_model, "world_model", "after actor backward")
         self._assert_no_grads(self.critic, "critic", "after actor backward")
         self._assert_no_grads(
@@ -1283,7 +1622,17 @@ class R2DreamerTrainer:
         )
 
         if update_index % int(cfg.ac_every) == 0:
-            ac_stats = self._ac_update(aux["last_state"].detach())
+            if cfg.all_states_imagination and "deter_seq" in aux:
+                valid = ~dones.bool()
+                deter_all = aux["deter_seq"][:, :-1][valid]
+                stoch_all = aux["stoch_seq"][:, :-1][valid]
+                if deter_all.shape[0] > 0:
+                    start_state = RSSMState(deter_all.detach(), stoch_all.detach())
+                else:
+                    start_state = aux["last_state"].detach()
+            else:
+                start_state = aux["last_state"].detach()
+            ac_stats = self._ac_update(start_state, update_index=update_index)
         else:
             ac_stats = dict(self._cached_ac_stats)
             ac_stats["ac_ran"] = 0.0
@@ -1331,6 +1680,8 @@ class R2DreamerTrainer:
         total_collect_time: float,
         total_train_time: float,
         recent_returns: deque[float],
+        recent_completions: deque[float] | None = None,
+        lr_scale: float = 1.0,
     ) -> dict[str, Any]:
         allocated_mib, reserved_mib = peak_vram_mib(self.device)
         row: dict[str, Any] = {
@@ -1353,6 +1704,12 @@ class R2DreamerTrainer:
                 "episode_return_mean": (
                     float(np.mean(recent_returns)) if len(recent_returns) > 0 else 0.0
                 ),
+                "episode_completion_mean": (
+                    float(np.mean(recent_completions))
+                    if recent_completions is not None and len(recent_completions) > 0
+                    else 0.0
+                ),
+                "lr_scale": float(lr_scale),
                 "episodes_completed": int(self.buffer.completed_episodes),
                 "randomized_episodes": int(self.buffer.randomized_episodes),
                 "default_episodes": int(self.buffer.default_episodes),
@@ -1381,6 +1738,34 @@ class R2DreamerTrainer:
             torch.cuda.empty_cache()
             torch.cuda.reset_peak_memory_stats(device)
 
+        if cfg.resume_from:
+            ckpt = torch.load(cfg.resume_from, map_location=device, weights_only=False)
+            self.world_model.load_state_dict(ckpt["world_model_state_dict"])
+            if not cfg.resume_wm_critic_only:
+                self.actor.load_state_dict(ckpt["actor_state_dict"])
+            self.critic.load_state_dict(ckpt["critic_state_dict"])
+            self.target_critic.load_state_dict(ckpt["target_critic_state_dict"])
+            self.opt_wm.load_state_dict(ckpt["opt_wm_state_dict"])
+            if not cfg.resume_wm_critic_only:
+                self.opt_actor.load_state_dict(ckpt["opt_actor_state_dict"])
+            self.opt_critic.load_state_dict(ckpt["opt_critic_state_dict"])
+            for opt, base_lr in (
+                (self.opt_wm, float(cfg.lr_wm)),
+                (self.opt_actor, float(cfg.lr_actor)),
+                (self.opt_critic, float(cfg.lr_critic)),
+            ):
+                for group in opt.param_groups:
+                    group["lr"] = base_lr
+            if ckpt.get("return_norm_low") is not None:
+                self.return_normalizer.low = ckpt["return_norm_low"]
+            if ckpt.get("return_norm_high") is not None:
+                self.return_normalizer.high = ckpt["return_norm_high"]
+            print(
+                f"Resumed full R2-Dreamer checkpoint from {cfg.resume_from} "
+                f"(updates={ckpt.get('updates', '?')}, env_frames={ckpt.get('env_frames', '?')})",
+                flush=True,
+            )
+
         agent_budget = max(1, int(cfg.total_env_steps) // int(model_cfg.action_repeat))
         metrics_path = self.run_dir / "metrics.jsonl"
         start_time = time.perf_counter()
@@ -1397,62 +1782,151 @@ class R2DreamerTrainer:
         logged_history: list[dict[str, Any]] = []
         last_logged_update = 0
         recent_returns: deque[float] = deque(maxlen=20)
+        recent_completions: deque[float] = deque(maxlen=20)
 
-        obs, _info, _randomized = self.env_mix.reset(self.palette_rng, seed=int(cfg.seed))
-        state = self.world_model.initial_state(1, device=device)
-        prev_action = torch.zeros(1, model_cfg.env_action_dim, device=device, dtype=torch.float32)
+        num_envs = int(cfg.num_envs)
+        use_vec = self.vec_envs is not None and num_envs > 1
+        if use_vec:
+            assert self.vec_envs is not None
+            obs_batch, _infos = self.vec_envs.reset(seed=int(cfg.seed))
+            obs_batch = np.asarray(obs_batch, dtype=np.uint8)
+            state = self.world_model.initial_state(num_envs, device=device)
+            prev_action = torch.zeros(
+                num_envs, model_cfg.env_action_dim, device=device, dtype=torch.float32
+            )
+            stream_bufs = [self.buffer._new_episode() for _ in range(num_envs)]
+            stream_steps = [0] * num_envs
+            obs = obs_batch[0]
+        else:
+            obs, _info, _randomized = self.env_mix.reset(self.palette_rng, seed=int(cfg.seed))
+            state = self.world_model.initial_state(1, device=device)
+            prev_action = torch.zeros(
+                1, model_cfg.env_action_dim, device=device, dtype=torch.float32
+            )
+            obs_batch = np.empty((0,), dtype=np.uint8)
+            stream_bufs = []
+            stream_steps = []
         export_path = self.run_dir / "model_inference.pt"
 
         try:
             with open(metrics_path, "w", encoding="utf-8") as metrics_file:
                 while agent_steps < agent_budget:
                     t0 = time.perf_counter()
-                    policy_action, state, rgb_np, hud_np = self._select_action(
-                        obs, state, prev_action
-                    )
-                    env_action = map_policy_action(policy_action, model_cfg.action_mode)
-                    next_obs, reward, terminated, truncated, _step_info = self.env_mix.step(
-                        policy_action
-                    )
-                    done = bool(terminated or truncated)
-                    reward_f = float(reward)
-                    episode_return += reward_f
-                    meta = None
-                    if episode_steps == 0:
-                        meta = {
-                            "randomized": bool(self.env_mix.active_randomized),
-                            "palette": (
-                                "randomized" if self.env_mix.active_randomized else "default"
-                            ),
-                        }
-                    self.buffer.add_transition(
-                        rgb_np, hud_np, env_action, reward_f, done, meta=meta
-                    )
-                    episode_steps += 1
-
-                    if done:
-                        terminal_rgb = self.extractor.resize_rgb_uint8(next_obs)
-                        terminal_hud = self.extractor.extract_hud(next_obs)
-                        summary = self.buffer.finish_episode(terminal_rgb, terminal_hud)
-                        recent_returns.append(float(summary["return"]))
-                        obs, _info, _randomized = self.env_mix.reset(
-                            self.palette_rng, seed=int(cfg.seed)
+                    if use_vec:
+                        assert self.vec_envs is not None
+                        policy_actions, state, rgb_batch, hud_batch = self._select_actions_batch(
+                            obs_batch, state, prev_action
                         )
-                        state = self.world_model.initial_state(1, device=device)
-                        prev_action = torch.zeros(
-                            1, model_cfg.env_action_dim, device=device, dtype=torch.float32
+                        env_actions = map_policy_action_batch(policy_actions, model_cfg.action_mode)
+                        next_obs_batch, rewards_arr, term_arr, trunc_arr, step_infos = (
+                            self.vec_envs.step(policy_actions)
                         )
-                        episode_steps = 0
-                        episode_return = 0.0
+                        next_obs_batch = np.asarray(next_obs_batch, dtype=np.uint8)
+                        dones_arr = np.logical_or(term_arr, trunc_arr)
+                        new_deter = state.deter.clone()
+                        new_stoch = state.stoch.clone()
+                        new_prev = torch.from_numpy(env_actions).to(device).float()
+                        final_obs_list = (
+                            step_infos.get("final_observation")
+                            if isinstance(step_infos, Mapping)
+                            else None
+                        )
+                        rand_cutoff = int(round(num_envs * float(cfg.randomize_fraction)))
+                        for i in range(num_envs):
+                            if stream_steps[i] == 0:
+                                stream_bufs[i].meta["randomized"] = bool(i < rand_cutoff)
+                                stream_bufs[i].meta["palette"] = (
+                                    "randomized" if stream_bufs[i].meta["randomized"] else "default"
+                                )
+                            stream_bufs[i].append(
+                                rgb_batch[i],
+                                hud_batch[i],
+                                env_actions[i],
+                                float(rewards_arr[i]),
+                                bool(dones_arr[i]),
+                            )
+                            stream_steps[i] += 1
+                            if bool(dones_arr[i]):
+                                t_raw = (
+                                    final_obs_list[i]
+                                    if final_obs_list is not None and final_obs_list[i] is not None
+                                    else next_obs_batch[i]
+                                )
+                                t_rgb = self.extractor.resize_rgb_uint8(t_raw)
+                                t_hud = self.extractor.extract_hud(t_raw)
+                                summary = self.buffer.add_completed_episode(
+                                    stream_bufs[i], t_rgb, t_hud
+                                )
+                                recent_returns.append(float(summary["return"]))
+                                # Approximate completion% from return + length
+                                est_comp = (
+                                    float(summary["return"]) + 0.1 * float(summary["length"])
+                                ) / 9.0
+                                recent_completions.append(max(0.0, min(100.0, est_comp)))
+                                stream_bufs[i] = self.buffer._new_episode()
+                                stream_steps[i] = 0
+                                new_deter[i].zero_()
+                                new_stoch[i].zero_()
+                                new_prev[i].zero_()
+                        obs_batch = next_obs_batch
+                        state = RSSMState(new_deter, new_stoch)
+                        prev_action = new_prev
+                        step_inc = num_envs
                     else:
-                        obs = next_obs
-                        prev_action = (
-                            torch.from_numpy(env_action).unsqueeze(0).to(device).float()
+                        policy_action, state, rgb_np, hud_np = self._select_action(
+                            obs, state, prev_action
                         )
+                        env_action = map_policy_action(policy_action, model_cfg.action_mode)
+                        next_obs, reward, terminated, truncated, _step_info = self.env_mix.step(
+                            policy_action
+                        )
+                        done = bool(terminated or truncated)
+                        reward_f = float(reward)
+                        episode_return += reward_f
+                        meta = None
+                        if episode_steps == 0:
+                            meta = {
+                                "randomized": bool(self.env_mix.active_randomized),
+                                "palette": (
+                                    "randomized" if self.env_mix.active_randomized else "default"
+                                ),
+                            }
+                        self.buffer.add_transition(
+                            rgb_np, hud_np, env_action, reward_f, done, meta=meta
+                        )
+                        episode_steps += 1
 
-                    agent_steps += 1
+                        if done:
+                            terminal_rgb = self.extractor.resize_rgb_uint8(next_obs)
+                            terminal_hud = self.extractor.extract_hud(next_obs)
+                            summary = self.buffer.finish_episode(terminal_rgb, terminal_hud)
+                            recent_returns.append(float(summary["return"]))
+                            unwrapped = self.env_mix.active_env.unwrapped
+                            track = getattr(unwrapped, "track", None)
+                            if track:
+                                comp = 100.0 * float(
+                                    getattr(unwrapped, "tile_visited_count", 0)
+                                ) / max(len(track), 1)
+                                recent_completions.append(comp)
+                            obs, _info, _randomized = self.env_mix.reset(
+                                self.palette_rng, seed=int(cfg.seed)
+                            )
+                            state = self.world_model.initial_state(1, device=device)
+                            prev_action = torch.zeros(
+                                1, model_cfg.env_action_dim, device=device, dtype=torch.float32
+                            )
+                            episode_steps = 0
+                            episode_return = 0.0
+                        else:
+                            obs = next_obs
+                            prev_action = (
+                                torch.from_numpy(env_action).unsqueeze(0).to(device).float()
+                            )
+                        step_inc = 1
+
+                    agent_steps += step_inc
                     env_frames = agent_steps * int(model_cfg.action_repeat)
-                    steps_since_update += 1
+                    steps_since_update += step_inc
                     collect_dt = time.perf_counter() - t0
                     total_collect_time += collect_dt
                     collect_since_update += collect_dt
@@ -1463,6 +1937,15 @@ class R2DreamerTrainer:
                         and self.buffer.can_sample(int(cfg.batch_length))
                     )
                     if ready:
+                        progress = min(max(agent_steps / max(agent_budget, 1), 0.0), 1.0)
+                        lr_scale = 1.0 + (float(cfg.lr_final_scale) - 1.0) * progress
+                        for opt, base_lr in (
+                            (self.opt_wm, float(cfg.lr_wm)),
+                            (self.opt_actor, float(cfg.lr_actor)),
+                            (self.opt_critic, float(cfg.lr_critic)),
+                        ):
+                            for group in opt.param_groups:
+                                group["lr"] = base_lr * lr_scale
                         update_start = time.perf_counter()
                         update_stats = self._train_update(updates + 1)
                         train_dt = time.perf_counter() - update_start
@@ -1479,6 +1962,8 @@ class R2DreamerTrainer:
                             total_collect_time=total_collect_time,
                             total_train_time=total_train_time,
                             recent_returns=recent_returns,
+                            recent_completions=recent_completions,
+                            lr_scale=lr_scale,
                         )
                         collect_since_update = 0.0
                         loss_history.append(row)
@@ -1493,6 +1978,34 @@ class R2DreamerTrainer:
                             save_inference_checkpoint(
                                 export_path, self.world_model, self.actor, model_cfg
                             )
+                            if bool(cfg.save_snapshots):
+                                snap_dir = self.run_dir / "checkpoints"
+                                snap_dir.mkdir(parents=True, exist_ok=True)
+                                save_inference_checkpoint(
+                                    snap_dir / f"u{updates:05d}.pt",
+                                    self.world_model,
+                                    self.actor,
+                                    model_cfg,
+                                )
+                            if bool(cfg.save_full_checkpoints):
+                                full_dir = self.run_dir / "train_checkpoints"
+                                full_dir.mkdir(parents=True, exist_ok=True)
+                                full_payload = {
+                                    "world_model_state_dict": self.world_model.state_dict(),
+                                    "actor_state_dict": self.actor.state_dict(),
+                                    "critic_state_dict": self.critic.state_dict(),
+                                    "target_critic_state_dict": self.target_critic.state_dict(),
+                                    "opt_wm_state_dict": self.opt_wm.state_dict(),
+                                    "opt_actor_state_dict": self.opt_actor.state_dict(),
+                                    "opt_critic_state_dict": self.opt_critic.state_dict(),
+                                    "updates": updates,
+                                    "agent_steps": agent_steps,
+                                    "env_frames": env_frames,
+                                    "return_norm_low": self.return_normalizer.low,
+                                    "return_norm_high": self.return_normalizer.high,
+                                }
+                                torch.save(full_payload, full_dir / f"u{updates:05d}.pt")
+                                torch.save(full_payload, self.run_dir / "train_latest.pt")
                 if updates > 0 and last_logged_update != updates and len(loss_history) > 0:
                     row = loss_history[-1]
                     self._write_metric(metrics_file, row)
@@ -1624,6 +2137,8 @@ class R2DreamerTrainer:
     def close(self) -> None:
         if not self._closed:
             self.env_mix.close()
+            if self.vec_envs is not None:
+                self.vec_envs.close()
             self._closed = True
 
 

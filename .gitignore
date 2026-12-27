@@ -21,6 +21,8 @@ logs/
 outputs/
 checkpoints/
 dist/
+docs/exploration/**/media/
+docs/exploration/**/checkpoints/
 *.pt
 *.pth
 *.ckpt

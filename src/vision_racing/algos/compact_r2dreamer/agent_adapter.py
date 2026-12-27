@@ -10,8 +10,9 @@
   action.
 * ``reset(seed)`` zeroes the RSSM state, previous action, cached action and
   step counter, and re-seeds a local NumPy RNG. Inference is fully
-  deterministic: the RSSM uses posterior probabilities (no sampling) and the
-  actor uses its tanh-mean mode. No global RNG state is touched.
+  deterministic: the RSSM uses hard one-hot argmax posterior states (no
+  sampling) and the actor uses its tanh-mean mode. No global RNG state is
+  touched.
 """
 
 from __future__ import annotations
@@ -120,13 +121,19 @@ class R2DreamerAgent:
             with torch.inference_mode():
                 spatial_t = torch.from_numpy(spatial).unsqueeze(0).to(self.device)
                 hud_t = torch.from_numpy(hud).unsqueeze(0).to(self.device)
-                next_state, policy_action, _prior_probs, _post_probs = self.model.act(
-                    spatial_t,
-                    hud_t,
+                embed = self.model.encoder(spatial_t, hud_t)["embed"]
+                next_state, _prior_probs, post_probs = self.model.rssm.obs_step(
                     self._state,
                     self._prev_action,
+                    embed,
                     deterministic=True,
                 )
+                # Match training/imagination hard one-hot categorical stoch state.
+                hard_stoch = torch.nn.functional.one_hot(
+                    post_probs.argmax(dim=-1), num_classes=post_probs.shape[-1]
+                ).to(dtype=post_probs.dtype)
+                next_state = RSSMState(next_state.deter, hard_stoch)
+                policy_action = self.model.actor.mode(next_state.features())
                 policy_np = policy_action.squeeze(0).to("cpu").numpy().astype(np.float32)
             env_action = map_policy_action(policy_np, self.action_mode)
             self._state = next_state

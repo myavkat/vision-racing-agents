@@ -76,6 +76,8 @@ class ModelConfig:
     continue_loss_coef: float = 1.0
     actor_log_std_min: float = -5.0
     actor_log_std_max: float = 2.0
+    use_layernorm: bool = False
+    project_dyn_inputs: bool = False
 
     def __post_init__(self) -> None:
         if self.rep_loss not in REP_LOSS_MODES:
@@ -203,6 +205,8 @@ class ModelConfig:
                 kwargs[key] = [int(c) for c in value]
             elif key in ("rep_loss", "action_mode"):
                 kwargs[key] = str(value)
+            elif key in ("use_layernorm", "project_dyn_inputs"):
+                kwargs[key] = bool(value)
             else:
                 kwargs[key] = value
         return cls(**kwargs)
@@ -359,12 +363,18 @@ class Encoder(nn.Module):
 
 
 def _build_mlp(
-    in_dim: int, hidden_units: int, out_dim: int, hidden_layers: int = 2
+    in_dim: int,
+    hidden_units: int,
+    out_dim: int,
+    hidden_layers: int = 2,
+    use_layernorm: bool = False,
 ) -> nn.Sequential:
     layers: list[nn.Module] = []
     d_in = int(in_dim)
     for _ in range(hidden_layers):
         layers.append(nn.Linear(d_in, hidden_units))
+        if use_layernorm:
+            layers.append(nn.LayerNorm(hidden_units))
         layers.append(nn.SiLU())
         d_in = hidden_units
     layers.append(nn.Linear(d_in, out_dim))
@@ -377,7 +387,12 @@ class RewardHead(nn.Module):
     def __init__(self, config: ModelConfig) -> None:
         super().__init__()
         self.bins = config.reward_bins
-        self.net = _build_mlp(config.state_dim, config.hidden_units, config.reward_bins)
+        self.net = _build_mlp(
+            config.state_dim,
+            config.hidden_units,
+            config.reward_bins,
+            use_layernorm=config.use_layernorm,
+        )
 
     def forward(self, state_features: torch.Tensor) -> torch.Tensor:
         return self.net(state_features.float()).float()
@@ -388,7 +403,12 @@ class ContinueHead(nn.Module):
 
     def __init__(self, config: ModelConfig) -> None:
         super().__init__()
-        self.net = _build_mlp(config.state_dim, config.hidden_units, 1)
+        self.net = _build_mlp(
+            config.state_dim,
+            config.hidden_units,
+            1,
+            use_layernorm=config.use_layernorm,
+        )
 
     def forward(self, state_features: torch.Tensor) -> torch.Tensor:
         return self.net(state_features.float()).float().squeeze(-1)
@@ -400,25 +420,26 @@ class Critic(nn.Module):
     def __init__(self, config: ModelConfig) -> None:
         super().__init__()
         self.bins = config.critic_bins
-        self.net = _build_mlp(config.state_dim, config.hidden_units, config.critic_bins)
+        self.net = _build_mlp(
+            config.state_dim,
+            config.hidden_units,
+            config.critic_bins,
+            use_layernorm=config.use_layernorm,
+        )
 
     def forward(self, state_features: torch.Tensor) -> torch.Tensor:
         return self.net(state_features.float()).float()
 
 
 class Projector(nn.Module):
-    """Two-layer Barlow Twins posterior projector MLP (in_dim -> hidden -> out_dim)."""
+    """Single direct linear Barlow Twins posterior projector (state_dim -> total_embed_dim)."""
 
     def __init__(self, in_dim: int, out_dim: int, hidden_dim: int = 256) -> None:
         super().__init__()
         self.in_dim = int(in_dim)
         self.out_dim = int(out_dim)
         self.hidden_dim = int(hidden_dim)
-        self.net = nn.Sequential(
-            nn.Linear(self.in_dim, self.hidden_dim),
-            nn.SiLU(),
-            nn.Linear(self.hidden_dim, self.out_dim),
-        )
+        self.net = nn.Linear(self.in_dim, self.out_dim)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.net(x.float())
@@ -474,13 +495,21 @@ class Actor(nn.Module):
         self.action_dim = config.action_dim
         self.log_std_min = float(config.actor_log_std_min)
         self.log_std_max = float(config.actor_log_std_max)
-        self.net = _build_mlp(config.state_dim, config.hidden_units, 2 * self.action_dim)
+        self.net = _build_mlp(
+            config.state_dim,
+            config.hidden_units,
+            2 * self.action_dim,
+            use_layernorm=config.use_layernorm,
+        )
 
     def forward(self, state_features: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         out = self.net(state_features.float()).float()
         mean = out[..., : self.action_dim]
         log_std = out[..., self.action_dim :]
-        log_std = torch.clamp(log_std, self.log_std_min, self.log_std_max)
+        mean = 2.5 * torch.tanh(mean / 2.5)
+        log_std = self.log_std_min + 0.5 * (self.log_std_max - self.log_std_min) * (
+            torch.tanh(log_std) + 1.0
+        )
         return mean, log_std
 
     def distribution(self, state_features: torch.Tensor) -> SquashedNormal:
@@ -512,6 +541,8 @@ class WorldModel(nn.Module):
             hidden_units=config.hidden_units,
             unimix=config.unimix,
             env_action_dim=config.env_action_dim,
+            use_layernorm=config.use_layernorm,
+            project_dyn_inputs=config.project_dyn_inputs,
         )
         self.reward_head = RewardHead(config)
         self.continue_head = ContinueHead(config)
@@ -768,6 +799,8 @@ def world_model_loss(
     prior_list: list[torch.Tensor] = []
     post_list: list[torch.Tensor] = []
     feature_list: list[torch.Tensor] = []
+    deter_list: list[torch.Tensor] = []
+    stoch_list: list[torch.Tensor] = []
     for t in range(length):
         act = zero_action if t == 0 else actions[:, t - 1].float()
         state, prior_probs_t, post_probs_t = rssm.obs_step(
@@ -780,6 +813,8 @@ def world_model_loss(
         prior_list.append(prior_probs_t)
         post_list.append(post_probs_t)
         feature_list.append(state.features())
+        deter_list.append(state.deter.detach())
+        stoch_list.append(state.stoch.detach())
     features = torch.stack(feature_list, dim=1)
     prior_probs = torch.stack(prior_list, dim=1)
     post_probs = torch.stack(post_list, dim=1)
@@ -831,6 +866,8 @@ def world_model_loss(
     if return_aux:
         aux = {
             "last_state": state.detach(),
+            "deter_seq": torch.stack(deter_list, dim=1),
+            "stoch_seq": torch.stack(stoch_list, dim=1),
             "features": features,
             "prior_probs": prior_probs,
             "post_probs": post_probs,
@@ -854,6 +891,8 @@ class R2DreamerInference(nn.Module):
             hidden_units=config.hidden_units,
             unimix=config.unimix,
             env_action_dim=config.env_action_dim,
+            use_layernorm=config.use_layernorm,
+            project_dyn_inputs=config.project_dyn_inputs,
         )
         self.actor = Actor(config)
 

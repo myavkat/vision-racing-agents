@@ -19,8 +19,8 @@ gae_lambda: 0.95
 clip_coef: 0.2
 clip_vf: 0.2
 vf_coef: 0.5
-ent_coef_start: 0.005
-ent_coef_end: 0.001
+ent_coef_start: 0.01
+ent_coef_end: 0.002
 lr_start: 0.0003
 lr_end: 0.00003
 max_grad_norm: 0.5
@@ -40,8 +40,15 @@ randomize_fraction: 0.8
 lap_complete_percent: 0.95
 stall_enabled: true
 stall_min_step: 50
-stall_no_reward_steps: 100
+stall_no_reward_steps: 40
 stall_min_cum_reward: -25.0
+track_repeat: 5
+offtrack_penalty_coef: 0.01
+offtrack_exp_scale: 0.12
+loiter_penalty: 0.05
+loiter_window: 30
+loiter_min_disp: 12.0
+loiter_min_step: 40
 
 # Checkpoint export and console logging.
 export_interval_updates: 50

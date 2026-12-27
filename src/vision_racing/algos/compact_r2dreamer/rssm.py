@@ -184,6 +184,8 @@ class CompactRSSM(nn.Module):
         hidden_units: int = 256,
         unimix: float = 0.01,
         env_action_dim: int = 3,
+        use_layernorm: bool = False,
+        project_dyn_inputs: bool = False,
     ) -> None:
         super().__init__()
         if embed_dim < 1:
@@ -199,19 +201,53 @@ class CompactRSSM(nn.Module):
         self.hidden_units = int(hidden_units)
         self.unimix = float(unimix)
         self.env_action_dim = int(env_action_dim)
+        self.use_layernorm = bool(use_layernorm)
+        self.project_dyn_inputs = bool(project_dyn_inputs)
         self.stoch_flat_dim = self.stoch_size * self.num_classes
 
-        self.dynamics = nn.GRUCell(self.stoch_flat_dim + self.env_action_dim, self.deter_size)
-        self.prior_net = nn.Sequential(
-            nn.Linear(self.deter_size, self.hidden_units),
-            nn.SiLU(),
-            nn.Linear(self.hidden_units, self.stoch_flat_dim),
-        )
-        self.post_net = nn.Sequential(
-            nn.Linear(self.deter_size + self.embed_dim, self.hidden_units),
-            nn.SiLU(),
-            nn.Linear(self.hidden_units, self.stoch_flat_dim),
-        )
+        if self.project_dyn_inputs:
+            stoch_dim_proj = 256
+            action_dim_proj = 64
+            self.stoch_proj: nn.Module | None = nn.Sequential(
+                nn.Linear(self.stoch_flat_dim, stoch_dim_proj),
+                nn.LayerNorm(stoch_dim_proj),
+                nn.SiLU(),
+            )
+            self.action_proj: nn.Module | None = nn.Sequential(
+                nn.Linear(self.env_action_dim, action_dim_proj),
+                nn.LayerNorm(action_dim_proj),
+                nn.SiLU(),
+            )
+            self.dynamics = nn.GRUCell(stoch_dim_proj + action_dim_proj, self.deter_size)
+        else:
+            self.stoch_proj = None
+            self.action_proj = None
+            self.dynamics = nn.GRUCell(self.stoch_flat_dim + self.env_action_dim, self.deter_size)
+
+        if self.use_layernorm:
+            self.prior_net = nn.Sequential(
+                nn.Linear(self.deter_size, self.hidden_units),
+                nn.LayerNorm(self.hidden_units),
+                nn.SiLU(),
+                nn.Linear(self.hidden_units, self.stoch_flat_dim),
+            )
+            self.post_net = nn.Sequential(
+                nn.Linear(self.deter_size + self.embed_dim, self.hidden_units),
+                nn.LayerNorm(self.hidden_units),
+                nn.SiLU(),
+                nn.Linear(self.hidden_units, self.stoch_flat_dim),
+            )
+        else:
+            self.prior_net = nn.Sequential(
+                nn.Linear(self.deter_size, self.hidden_units),
+                nn.SiLU(),
+                nn.Linear(self.hidden_units, self.stoch_flat_dim),
+            )
+            self.post_net = nn.Sequential(
+                nn.Linear(self.deter_size + self.embed_dim, self.hidden_units),
+                nn.SiLU(),
+                nn.Linear(self.hidden_units, self.stoch_flat_dim),
+            )
 
     def initial_state(
         self,
@@ -281,7 +317,13 @@ class CompactRSSM(nn.Module):
         device = prev_state.deter.device
         action_f = self._prepare_action(action, batch_size, device)
         stoch_flat = prev_state.stoch.float().reshape(batch_size, -1)
-        dyn_input = torch.cat([stoch_flat, action_f], dim=-1)
+        if self.project_dyn_inputs:
+            assert self.stoch_proj is not None and self.action_proj is not None
+            dyn_input = torch.cat(
+                [self.stoch_proj(stoch_flat), self.action_proj(action_f)], dim=-1
+            )
+        else:
+            dyn_input = torch.cat([stoch_flat, action_f], dim=-1)
         deter_new = self.dynamics(dyn_input, prev_state.deter.float()).float()
         prior_logits = self.prior_net(deter_new)
         return deter_new, prior_logits
