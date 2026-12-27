@@ -24,13 +24,14 @@ import numpy as np  # noqa: E402
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FIG_DIR = REPO_ROOT / "report" / "figures"
 
-# Cohesive calm palette matching the report aesthetic
-COLOR_RPPO = "#1F4E79"  # deep slate blue
-COLOR_R2 = "#B45309"  # warm amber/ochre
-COLOR_INK = "#1F2933"
-COLOR_MUTED = "#6B7280"
-COLOR_GRID = "#E5E7EB"
-COLOR_COLLECT = "#94A3B8"
+# Monochrome grayscale palette matching the report aesthetic
+COLOR_RPPO = "#111111"  # near-black
+COLOR_R2 = "#666666"  # medium gray
+COLOR_INK = "#111111"
+COLOR_MUTED = "#555555"
+COLOR_GRID = "#DCDCDC"
+COLOR_COLLECT = "#D4D4D4"
+COLOR_UPDATE = "#262626"
 
 
 def _smooth(values: np.ndarray, window: int) -> np.ndarray:
@@ -123,8 +124,10 @@ def make_learning_curves() -> None:
     fig.subplots_adjust(wspace=0.08, left=0.09, right=0.98, top=0.80, bottom=0.22)
 
     # Left: full linear scale (shows RPPO's 9.4M frame climb and R2's steep takeoff)
-    ax1.plot(rppo_x, _smooth(rppo_y, 35), color=COLOR_RPPO, lw=1.7, label="IMPALA-GRU-RPPO")
-    ax1.plot(r2_x, _smooth(r2_y, 4), color=COLOR_R2, lw=1.7, label="Compact R2-Dreamer (v4)")
+    ax1.plot(rppo_x, _smooth(rppo_y, 35), color=COLOR_RPPO, lw=1.6, ls="-", label="IMPALA-GRU-RPPO")
+    ax1.plot(
+        r2_x, _smooth(r2_y, 4), color=COLOR_R2, lw=1.6, ls="--", label="Compact R2-Dreamer"
+    )
     ax1.set_title(
         "Full training budget (0–9.4M frames)",
         fontsize=9,
@@ -136,7 +139,7 @@ def make_learning_curves() -> None:
     ax1.set_ylabel("Training episode return", fontsize=8.5, color=COLOR_INK)
     ax1.set_xlim(0, 9.7)
     ax1.set_ylim(-40, 960)
-    ax1.axhline(800, color=COLOR_MUTED, lw=0.7, ls="--", alpha=0.6)
+    ax1.axhline(800, color=COLOR_MUTED, lw=0.7, ls=":", alpha=0.8)
     _style_ax(ax1)
     ax1.legend(
         loc="lower right", frameon=True, facecolor="white", edgecolor=COLOR_GRID, fontsize=7.5
@@ -145,9 +148,14 @@ def make_learning_curves() -> None:
     # Right: zoomed early window (0–0.8M frames) highlighting 12.9x sample efficiency
     rppo_mask = rppo_x <= 0.85
     ax2.plot(
-        rppo_x[rppo_mask], _smooth(rppo_y[rppo_mask], 12), color=COLOR_RPPO, lw=1.7, label="RPPO"
+        rppo_x[rppo_mask],
+        _smooth(rppo_y[rppo_mask], 12),
+        color=COLOR_RPPO,
+        lw=1.6,
+        ls="-",
+        label="RPPO",
     )
-    ax2.plot(r2_x, _smooth(r2_y, 4), color=COLOR_R2, lw=1.7, label="R2-Dreamer (v4)")
+    ax2.plot(r2_x, _smooth(r2_y, 4), color=COLOR_R2, lw=1.6, ls="--", label="R2-Dreamer")
     ax2.set_title(
         "Zoomed sample efficiency (0–0.8M frames)",
         fontsize=9,
@@ -157,15 +165,15 @@ def make_learning_curves() -> None:
     )
     ax2.set_xlabel("Cumulative environment frames (millions)", fontsize=8.5, color=COLOR_INK)
     ax2.set_xlim(0, 0.78)
-    ax2.axhline(800, color=COLOR_MUTED, lw=0.7, ls="--", alpha=0.6)
+    ax2.axhline(800, color=COLOR_MUTED, lw=0.7, ls=":", alpha=0.8)
     ax2.annotate(
         "12.9× fewer frames",
         xy=(0.72, 700),
         xytext=(0.24, 835),
         fontsize=7.3,
-        color=COLOR_R2,
+        color=COLOR_INK,
         fontweight="bold",
-        arrowprops={"arrowstyle": "->", "color": COLOR_R2, "lw": 0.9},
+        arrowprops={"arrowstyle": "->", "color": COLOR_INK, "lw": 0.9},
     )
     _style_ax(ax2)
 
@@ -184,9 +192,9 @@ def make_final_comparison() -> None:
         timing = json.load(f)
 
     fig, (ax1, ax2) = plt.subplots(
-        1, 2, figsize=(7.0, 2.25), gridspec_kw={"width_ratios": [1.35, 1.0]}
+        1, 2, figsize=(7.0, 2.45), gridspec_kw={"width_ratios": [1.35, 1.0]}
     )
-    fig.subplots_adjust(wspace=0.28, left=0.09, right=0.98, top=0.80, bottom=0.23)
+    fig.subplots_adjust(wspace=0.28, left=0.09, right=0.98, top=0.72, bottom=0.21)
 
     # Panel A: 20-seed test completion %
     regimes = ["standard", "randomized", "strict_full_lap"]
@@ -202,8 +210,27 @@ def make_final_comparison() -> None:
 
     x = np.arange(len(regimes))
     w = 0.34
-    b1 = ax1.bar(x - w / 2, rppo_means, w, color=COLOR_RPPO, label="IMPALA-GRU-RPPO", zorder=3)
-    b2 = ax1.bar(x + w / 2, r2_means, w, color=COLOR_R2, label="Compact R2-Dreamer", zorder=3)
+    b1 = ax1.bar(
+        x - w / 2,
+        rppo_means,
+        w,
+        color="#262626",
+        edgecolor="#111111",
+        linewidth=0.6,
+        label="IMPALA-GRU-RPPO",
+        zorder=3,
+    )
+    b2 = ax1.bar(
+        x + w / 2,
+        r2_means,
+        w,
+        color="#CFCFCF",
+        edgecolor="#111111",
+        linewidth=0.6,
+        hatch="///",
+        label="Compact R2-Dreamer",
+        zorder=3,
+    )
     ax1.errorbar(
         x - w / 2,
         rppo_means,
@@ -225,39 +252,46 @@ def make_final_comparison() -> None:
         zorder=4,
     )
     for bar, val, std in zip(b1, rppo_means, rppo_stds, strict=True):
-        top = max(val + std, val) + 2.2
+        top = max(val + std, val) + 2.5
         ax1.text(
             bar.get_x() + bar.get_width() / 2,
             top,
             f"{val:.1f}%",
             ha="center",
             va="bottom",
-            fontsize=6.6,
+            fontsize=6.5,
             fontweight="bold",
-            color=COLOR_RPPO,
+            color=COLOR_INK,
         )
     for bar, val, std in zip(b2, r2_means, r2_stds, strict=True):
-        top = max(val + std, val) + 2.2
+        top = max(val + std, val) + 2.5
         ax1.text(
             bar.get_x() + bar.get_width() / 2,
             top,
             f"{val:.1f}%",
             ha="center",
             va="bottom",
-            fontsize=6.6,
+            fontsize=6.5,
             fontweight="bold",
-            color=COLOR_R2,
+            color=COLOR_INK,
         )
 
     ax1.set_xticks(x)
     ax1.set_xticklabels(labels, fontsize=7.6)
-    ax1.set_ylim(0, 119)
+    ax1.set_ylim(0, 122)
+    ax1.set_yticks([0, 25, 50, 75, 100])
     ax1.set_ylabel("Mean completion (%)", fontsize=8.5, color=COLOR_INK)
     ax1.set_title(
-        "Unseen test tracks (20 seeds)", fontsize=9, fontweight="bold", color=COLOR_INK, pad=6
+        "Unseen test tracks (20 seeds)", fontsize=9, fontweight="bold", color=COLOR_INK, pad=18
     )
     ax1.legend(
-        loc="lower right", frameon=True, facecolor="white", edgecolor=COLOR_GRID, fontsize=7.0
+        loc="lower center",
+        bbox_to_anchor=(0.5, 1.0),
+        ncol=2,
+        frameon=False,
+        fontsize=7.0,
+        handletextpad=0.4,
+        columnspacing=1.0,
     )
     _style_ax(ax1)
 
@@ -270,9 +304,26 @@ def make_final_comparison() -> None:
     y = np.arange(2)
     collect = [rppo_c, r2_c]
     update = [rppo_u, r2_u]
-    ax2.barh(y, collect, height=0.52, color=COLOR_COLLECT, label="Data collection", zorder=3)
     ax2.barh(
-        y, update, left=collect, height=0.52, color=COLOR_R2, label="Gradient updates", zorder=3
+        y,
+        collect,
+        height=0.48,
+        color=COLOR_COLLECT,
+        edgecolor="#111111",
+        linewidth=0.6,
+        label="Data collection",
+        zorder=3,
+    )
+    ax2.barh(
+        y,
+        update,
+        left=collect,
+        height=0.48,
+        color=COLOR_UPDATE,
+        edgecolor="#111111",
+        linewidth=0.6,
+        label="Gradient updates",
+        zorder=3,
     )
     ax2.text(
         rppo_c + rppo_u + 0.18,
@@ -295,11 +346,18 @@ def make_final_comparison() -> None:
     ax2.set_yticks(y)
     ax2.set_yticklabels(["IMPALA-GRU\nRPPO", "Compact\nR2-Dreamer"], fontsize=7.8)
     ax2.invert_yaxis()
-    ax2.set_xlim(0, 11.2)
+    ax2.set_xlim(0, 11.4)
+    ax2.set_ylim(1.55, -0.55)
     ax2.set_xlabel("Training time (hours)", fontsize=8.5, color=COLOR_INK)
-    ax2.set_title("Compute budget split", fontsize=9, fontweight="bold", color=COLOR_INK, pad=6)
+    ax2.set_title("Compute budget split", fontsize=9, fontweight="bold", color=COLOR_INK, pad=18)
     ax2.legend(
-        loc="lower right", frameon=True, facecolor="white", edgecolor=COLOR_GRID, fontsize=7.0
+        loc="lower center",
+        bbox_to_anchor=(0.5, 1.0),
+        ncol=2,
+        frameon=False,
+        fontsize=6.8,
+        handletextpad=0.4,
+        columnspacing=0.9,
     )
     ax2.spines["top"].set_visible(False)
     ax2.spines["right"].set_visible(False)

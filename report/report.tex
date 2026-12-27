@@ -1,34 +1,27 @@
 \documentclass[10pt,a4paper]{article}
 
-\usepackage[top=1.12cm,bottom=1.12cm,left=1.4cm,right=1.4cm]{geometry}
+\usepackage[top=1.18cm,bottom=1.18cm,left=1.35cm,right=1.35cm]{geometry}
 \usepackage[T1]{fontenc}
 \usepackage[utf8]{inputenc}
 \usepackage{lmodern}
 \usepackage{microtype}
 \usepackage{graphicx}
 \usepackage{booktabs}
-\usepackage{xcolor}
 \usepackage{titlesec}
+\usepackage{indentfirst}
 \usepackage{enumitem}
 \usepackage[hidelinks]{hyperref}
 \usepackage{caption}
 
-\definecolor{ink}{HTML}{1F2933}
-\definecolor{slate}{HTML}{1F4E79}
-\definecolor{amber}{HTML}{B45309}
-\definecolor{muted}{HTML}{6B7280}
-\definecolor{softbg}{HTML}{F4F6F8}
-
-\color{ink}
-\setlength{\parindent}{0pt}
-\setlength{\parskip}{3.2pt}
+\setlength{\parindent}{1.5em}
+\setlength{\parskip}{3.0pt}
 \setlength{\columnsep}{16pt}
-\captionsetup{font={small,color=muted},labelfont={bf,color=ink},skip=3pt}
+\captionsetup{font=small,labelfont=bf,skip=3pt}
 
-\titleformat{\section}{\large\bfseries\color{slate}}{}{0em}{}[\vspace{-3pt}\color{amber}\hrule height 0.9pt\vspace{1.5pt}]
-\titlespacing*{\section}{0pt}{5.5pt}{2.5pt}
+\titleformat{\section}{\large\bfseries}{}{0em}{}[\vspace{-3pt}\hrule height 0.6pt\vspace{1.5pt}]
+\titlespacing*{\section}{0pt}{6.5pt}{3pt}
 
-\titleformat{\subsection}{\normalsize\bfseries\color{ink}}{}{0em}{}
+\titleformat{\subsection}{\normalsize\bfseries}{}{0em}{}
 \titlespacing*{\subsection}{0pt}{4pt}{1pt}
 
 \setlist[itemize]{leftmargin=1.15em,itemsep=1.5pt,topsep=2pt,parsep=0pt}
@@ -38,63 +31,62 @@
 \begin{document}
 
 % --- Header ---
-\noindent\colorbox{softbg}{%
-  \parbox{\dimexpr\textwidth-2\fboxsep\relax}{%
-    \vspace{4pt}
-    {\LARGE\bfseries\color{ink} Two Ways to Learn a Corner}\\[2pt]
-    {\normalsize\color{slate} Comparing Model-Free Recurrent PPO and Decoder-Free R2-Dreamer on \texttt{CarRacing-v3}}\\[3pt]
-    {\footnotesize\color{muted} Autonomous Car Racing \textperiodcentered\ Group XX \textperiodcentered\ Pure PyTorch \textperiodcentered\ Evaluation on Unseen Tracks}
-    \vspace{4pt}
-  }%
-}
+\noindent
+\begin{minipage}{\textwidth}
+  \hrule height 0.8pt
+  \vspace{6pt}
+  {\LARGE\bfseries Autonomous Driving in \texttt{CarRacing-v3}:\\Recurrent PPO vs.\ Compact R2-Dreamer}\\[2pt]
+  {\footnotesize Autonomous Car Racing Project Report \textperiodcentered\ Mehmet Yavuz Katranc\i{} (26411002) \textperiodcentered\ Erdem \c{C}elik (26411005) \textperiodcentered\ Pure PyTorch}
+  \vspace{6pt}
+  \hrule height 0.8pt
+\end{minipage}
 
 \vspace{4pt}
 
-\section{The Problem and Our Shared Setup}
-Teaching a neural network to drive in \texttt{CarRacing-v3} looks deceptively simple until the colors change. With domain randomization turned on, grass, asphalt, and curbs can swap into almost any palette, including pairs with nearly identical brightness. A vision encoder that relies on color shortcuts quickly drives off the road on unseen tracks.
+\section{Problem Setup and Shared Preprocessing}
+In \texttt{CarRacing-v3} with domain randomization enabled, grass, road, and curb colors change across episodes and can have nearly equal luminance. Vision encoders that rely on fixed color cues generalize poorly to unseen palettes.
 
-To give both algorithms the same fair starting point, we built one shared preprocessing pipeline. Each frame is resized to $64\times64$ and expanded into four channels: the raw RGB image plus a color-Sobel edge magnitude map so track boundaries remain sharp even when road and grass share the same luminance. Alongside the image, a lightweight luminance-based parser extracts the seven HUD indicators (speed, four wheel-spin bars, steering angle, and gyroscope) without depending on bar hues. Both agents use a two-dimensional split action space (steering, plus one axis split between gas and brake) with an action repeat of two, and both train on an 80/20 mix of randomized and default palettes. All tuning and checkpoint selection stayed strictly on ten validation tracks (seeds 1000--1009), while final numbers come from twenty untouched test tracks (seeds 2000--2019) running unmodified \texttt{CarRacing-v3}.
+Both algorithms use the same preprocessing pipeline. Each frame is resized to $64\times64$ and stacked into four channels: raw RGB plus a color-Sobel edge magnitude channel so road boundaries stay visible even when road and grass share similar brightness. A luminance-based parser extracts the seven HUD indicators (speed, four wheel-spin bars, steering angle, and gyroscope) without depending on bar hues. Both agents use a two-dimensional split action space (steering, plus one axis split between gas and brake) with action repeat 2, and both train on an 80/20 mix of randomized and default palettes. All tuning and checkpoint selection used 10 validation tracks (seeds 1000-1009). Final evaluation ran on 20 held-out test tracks (seeds 2000-2019) in unmodified \texttt{CarRacing-v3}.
 
-Everything was implemented in pure PyTorch on a single laptop: AMD Ryzen 7 6800HS (16 threads), 7.75\,GiB RAM, and an NVIDIA GeForce RTX 3050 Laptop GPU (4\,GiB VRAM). Software versions match the grading contract (\texttt{gymnasium 1.2.2}, \texttt{Box2D 2.3.5}, \texttt{pygame 2.6.1}, PyTorch 2.16, Python 3.11).
+All training and evaluation ran in pure PyTorch on one laptop: AMD Ryzen 7 6800HS (16 threads), 7.75\,GiB RAM, and an NVIDIA GeForce RTX 3050 Laptop GPU (4\,GiB VRAM). Software versions match the grading environment (\texttt{gymnasium 1.2.2}, \texttt{Box2D 2.3.5}, \texttt{pygame 2.6.1}, PyTorch 2.16, Python 3.11).
 
-\section{Two Very Different Learners}
-We picked two complementary philosophies rather than two minor variants of the same method:
+\section{Algorithms}
+\textbf{IMPALA-GRU-RPPO.} We chose an IMPALA residual CNN to use a modern convolutional design that preserves fast CPU inference and avoids large backbones built for real-world image transfer. A three-stage IMPALA ResNet (channels $[16,32,32]$) encodes each frame and concatenates the visual features with the HUD telemetry and previous action. A single 256-unit GRU feeds a Beta-distribution policy trained with Recurrent PPO ($\gamma=0.99$, $\lambda=0.95$) across 15 asynchronous environments (3,200 cumulative updates). The inference checkpoint is 4.05\,MiB.
 
-\textbf{IMPALA-GRU-RPPO (Model-Free).} A compact three-stage IMPALA ResNet encodes each frame, feeds it with the HUD telemetry and previous action into a single GRU layer, and drives a Beta-distribution policy trained with Recurrent PPO. It learns directly from real track experience in parallel environments, keeping inference tiny (4.05\,MiB) and deterministic.
+\textbf{Compact R2-Dreamer.} We chose R2-Dreamer to test a general game reinforcement learning world model in the DreamerV3 family, scaled down and kept decoder-free so it stays practical on a single laptop. A four-layer stride-2 CNN (channels $[32,64,64,128]$) and a two-layer HUD MLP feed a categorical recurrent state-space model (RSSM; deterministic state 512, stochastic state $32\times16$) trained with a Barlow Twins redundancy-reduction loss and no pixel decoder. The actor and critic train on 15-step imagined latent rollouts sampled from replay sequences ($\mathrm{batch}=16\times32$, train ratio 16) using 6 asynchronous environments (20,000 cumulative updates). The inference checkpoint is 18.76\,MiB.
 
-\textbf{Compact R2-Dreamer (Model-Based, Decoder-Free).} Instead of reconstructing raw pixels like classic Dreamer, R2-Dreamer pairs a four-layer stride-2 CNN and a categorical recurrent state-space model (RSSM) with a Barlow Twins redundancy-reduction objective. The policy learns inside the world model's imagination rather than only on live frames, trading a slightly larger checkpoint (18.76\,MiB) for much stronger sample efficiency.
+\section{Training Issues and Modifications}
+Both algorithms plateaued below our target completion during early training. Inspecting evaluation trajectories, action logs, and optimizer states pointed to specific implementation issues in each method.
 
-\section{What Broke, and What Actually Fixed It}
-Our most interesting lessons did not come from sweeping hyperparameters. They came from watching the cars fail on video, inspecting what the networks were actually doing, and fixing a handful of quiet bugs.
+\textbf{IMPALA-GRU-RPPO.} Raw 3D actions under Beta PPO led to rapid entropy collapse, and harsh off-track penalties destabilized the critic. Switching to the 2D split action space with mild exponential off-track and loitering penalties enabled braking and lifted validation completion to 92.9\%, where the agent stopped crashing but hit the 1000-step limit because of low throttle.
 
-\textbf{RPPO learned to drive safely, then stopped improving.} Early shaping experiments taught us quickly what not to do. Giving the car a raw 3D action space under Beta PPO caused entropy to collapse immediately, and harsh off-track penalties destabilized the value network. Switching to a split 2D action space with gentle exponential off-track and loitering penalties unlocked braking and pushed the agent past ninety percent completion on validation tracks. Then it hit a stubborn plateau: it never crashed, yet it ran out of the 1000-step clock just short of the finish line because it drove too cautiously.
+Inspecting Adam's second-moment buffers showed that unnormalized episode returns (order $10^2$) produced critic gradients orders of magnitude larger than policy gradients. Global gradient clipping then scaled actor updates down by the same factor. Detaching the critic from the shared GRU trunk, switching the value loss to Huber loss, and clipping policy and critic gradients separately fixed this bottleneck and raised validation completion to 95.6\% on standard tracks (93.4\% randomized).
 
-Opening the optimizer state revealed the culprit. Because episode returns sit in the hundreds while policy losses sit near zero, the critic's gradients completely dwarfed the actor's. Global gradient clipping then shrank both together, effectively starving the driver head by three orders of magnitude. Once we detached the critic from the shared recurrent trunk, switched the critic to a Huber loss, and clipped policy and value gradients separately, the driver woke up immediately. It sped through hairpins it had previously crept around, and a short follow-up polish produced our final checkpoint.
+\textbf{Compact R2-Dreamer.} Early runs stalled near 62.9\% validation completion and collapsed during longer training. Evaluation logs showed high mean throttle (0.90) paired with rapid full-lock steering oscillations ($|\mathrm{steer}| \approx 0.97$), which kept average speed near half of RPPO's.
 
-\textbf{R2-Dreamer was never shy on the gas.} For days our model-based agent hovered around sixty percent completion and suffered sudden collapses. After watching its replays, our first guess was that the penalties made it afraid to accelerate. Checking the actual control outputs proved the opposite: it was already flooring the gas far harder than RPPO, while sawing the steering wheel from lock to lock several times a second and scrubbing off half its speed.
+Three changes addressed the instability. First, the trainer began imagining forward from all $B(T-1)$ non-terminal states in each batch so launches and camera zoom-in were covered. Second, we replaced 15-step backpropagation through categorical dynamics (which caused gradient spikes and rail saturation) with vectorized REINFORCE using a zero-centered online critic baseline. Third, we added LayerNorm with separate latent and action projections inside the RSSM and parallelized collection across 6 asynchronous environments. These edits removed steering oscillations and lifted validation completion above 90\%.
 
-A deeper audit exposed three compounding issues. First, the trainer only imagined forward from the final step of each sequence, throwing away most of the batch and never practicing launches or camera zoom-in. Second, backpropagating through fifteen imagined steps of categorical dynamics amplified gradient spikes and drove actions into the rails. Third, the world model concatenated the tiny 3D action next to a 512-dimensional latent vector, drowning out the effect of steering. Moving to vectorized REINFORCE imagination from all non-terminal states, adding LayerNorm with dedicated action and latent projections inside the RSSM, and parallelizing data collection across six asynchronous environments transformed the agent. Its reward predictions became well calibrated, steering oscillations vanished, and validation completion climbed past ninety percent without a single collapse.
+Finally, we aligned latent state sampling between training and inference. During training, the RSSM receives hard one-hot categorical samples, whereas our initial inference adapter passed soft posterior probabilities. Switching deterministic inference to one-hot argmax raised three-regime validation completion from 89.0\% to 93.0\% without retraining.
 
-One last surprise arrived after training ended. During training, the RSSM always passed hard one-hot categorical samples forward, whereas our inference adapter fed soft probability vectors. Switching inference to deterministic one-hot argmax aligned the two paths and delivered a clean, zero-cost jump in completion on randomized tracks.
+\clearpage
+\section{Experimental Results}
+Table~\ref{tab:final} and Figures~\ref{fig:curves}-\ref{fig:compare} summarize performance across the 20 held-out test tracks. Both agents obey all interface constraints and run in real time on CPU.
 
-\begin{figure}[t]
+\begin{figure}[!ht]
   \centering
   \includegraphics[width=0.92\textwidth]{figures/learning_curves.pdf}
-  \caption{Training return versus cumulative environment frames. RPPO climbs steadily over 9.4 million frames, while the upgraded R2-Dreamer (v4) reaches strong driving performance in well under one million frames.}
+  \caption{Training episode return versus cumulative environment frames. RPPO trains over 9.41 million frames, while Compact R2-Dreamer reaches similar returns in 0.73 million frames.}
   \label{fig:curves}
 \end{figure}
 
-\section{Head-to-Head on Unseen Tracks}
-On the twenty held-out test tracks, both agents drive cleanly, obey every constraint, and finish in real time on CPU. Figure~\ref{fig:curves} and Figure~\ref{fig:compare} capture the core contrast: RPPO achieves the highest ceiling, while R2-Dreamer gets remarkably close on a fraction of the experience.
-
-\begin{figure}[t]
+\begin{figure}[!ht]
   \centering
   \includegraphics[width=0.92\textwidth]{figures/final_comparison.pdf}
-  \caption{Official 20-seed test completion (mean with standard deviation whiskers) across all three evaluation regimes, alongside total training wall-clock time split between environment collection and gradient updates.}
+  \caption{Mean completion percentage (with standard deviation whiskers) on 20 unseen test tracks across three regimes, and total training wall-clock time split between data collection and gradient updates.}
   \label{fig:compare}
 \end{figure}
 
-\begin{table}[h]
+\begin{table}[!ht]
   \centering
   \footnotesize
   \setlength{\tabcolsep}{4pt}
@@ -103,20 +95,20 @@ On the twenty held-out test tracks, both agents drive cleanly, obey every constr
     \toprule
     \textbf{Algorithm} & \textbf{Standard (\% / R)} & \textbf{Randomized (\% / R)} & \textbf{Strict Full (\% / R)} & \textbf{Frames} & \textbf{Wall (col / upd)} & \textbf{CPU / GPU Lat.} \\
     \midrule
-    IMPALA-GRU-RPPO & 94.7 / 860.6 & \textbf{98.3} / \textbf{892.3} & \textbf{98.3} / \textbf{892.3} & 9.41\,M & 9.19\,h (6.69 / 2.50) & 2.35 / 2.77\,ms \\
+    IMPALA-GRU-RPPO & 94.6 / 860.6 & \textbf{98.3} / \textbf{892.2} & \textbf{98.3} / \textbf{892.2} & 9.41\,M & 9.19\,h (6.69 / 2.50) & 2.35 / 2.77\,ms \\
     Compact R2-Dreamer & 92.9 / 830.5 & 93.6 / 836.1 & 93.6 / 836.1 & \textbf{0.73\,M} & \textbf{3.60\,h} (0.93 / 2.67) & \textbf{2.23} / 3.29\,ms \\
     \bottomrule
   \end{tabular}%
   }
-  \caption{Final frozen models on twenty unseen test tracks (seeds 2000--2019, 1000 steps per episode). Latency reports mean per-step \texttt{predict()} time (200 measured steps after warmup). Both standalone packages pass \texttt{starter/validate.py} on CPU.}
+  \caption{Test results on 20 unseen tracks (seeds 2000-2019, 1000 steps per episode). Latency reports mean per-step \texttt{predict()} time (200 steps after warmup; CPU p95 is 5.54\,ms for RPPO and 4.60\,ms for R2-Dreamer).}
   \label{tab:final}
 \end{table}
 
-Two subtler patterns stood out in Table~\ref{tab:final}. On the default palette, R2-Dreamer actually posted a tighter spread and a higher worst-case floor than RPPO (83.6\% versus 68.2\%), while RPPO dominated once colors randomized, keeping its worst randomized lap above ninety percent and hitting full completion on almost every track. Even more surprising, CPU inference ran slightly faster than GPU inference for both models on single-frame steps, because copying a tiny image to the GPU and launching small kernels costs more than just running the network on the Ryzen CPU.
+On default colors, Compact R2-Dreamer had lower variance and a higher minimum completion than RPPO (83.6\% vs.\ 68.2\%). Under domain randomization, RPPO performed better, exceeding 95\% completion on 18 of 20 tracks (median 98.9\%, minimum 90.6\%). For both models, single-step CPU inference ran slightly faster than GPU inference because host-to-device transfers and kernel launch overhead exceed the forward-pass cost on a single $64\times64$ frame.
 
-\section{Takeaways}
-Building both algorithms side by side made their trade-offs impossible to miss. RPPO spent nearly three quarters of its wall-clock time simply stepping the physics simulator, yet its simple objective, tiny footprint, and rock-solid generalization under randomized palettes made it our strongest overall racer. R2-Dreamer inverted that compute profile: after vectorizing collection, it spent three quarters of its time updating the world model and policy in imagination, reaching competitive laps in roughly thirteen times fewer frames and finishing training in less than half the wall-clock time.
+\section{Conclusion}
+Both algorithms finished all three evaluation regimes cleanly, with clear differences in compute profile. RPPO spent 72.8\% of its 9.19\,h training time stepping the simulator, used a 4.05\,MiB checkpoint, and achieved the highest randomized completion (98.3\%). Compact R2-Dreamer spent 74.2\% of its 3.60\,h training time on GPU updates, reached 93.6\% randomized completion in 12.9$\times$ fewer frames, and achieved the lowest CPU step latency (2.23\,ms).
 
-If we had to pick one lesson to carry into the next project, it is that quiet engineering mismatches often matter more than new architectures. Separating the critic from the shared trunk unlocked RPPO's final leap; fixing how the world model received actions, aligning training and inference sampling, and switching to imagination-based REINFORCE transformed R2-Dreamer. Both self-contained submission packages live in \texttt{dist/Group\_XX/} and pass \texttt{starter/validate.py} cleanly on CPU with zero external dependencies.
+In both methods, the largest gains came from fixing optimization and training-to-inference mismatches: separating critic and policy gradients in RPPO, and aligning RSSM inputs, imagination, and sampling in R2-Dreamer. Both self-contained submission packages pass \texttt{starter/validate.py} on CPU without external dependencies.
 
 \end{document}
